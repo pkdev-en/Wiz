@@ -1,24 +1,4 @@
-"""u8asm - assembler for the nX-U8/100 and nX-U16/100 cores (ML620909 / ML620906), built from the
-opcode table in the OKI nX-U8/100 Core Instruction Manual, Chapter 4 and cross-checked against the
-LAPIS nX-U16/100 Core Instruction Manual, Chapter 4 (tools/check_core_tables.py).
-
-Core selection:  Assembler(core='nX-U16/100')   (aliases: 'u16', 'nxu16', 'nX-U8/100', 'u8', 'nxu8').
-The two manuals list the SAME 170 opcode patterns, flags and register set, so both cores share one
-encoder (ENCODING_TABLE below) and produce byte-identical ROMs; the core only decides the label, the
-conditional-branch cycle model (CORES[...]['bcond_cycles']) and what errors are reported.
-
-Words are 16-bit little-endian. Output is a flat ROM image starting at 0x0000.
-
-Supported syntax (one statement per line, ';' starts a comment):
-    label:
-    NAME EQU expr
-    ORG expr
-    DW expr[, expr...]      DB expr[, expr...]
-    MNEMONIC operands
-Pseudo-instructions (always safe for any distance):
-    JMP label               -> B label
-    JCC label               -> inverted short branch over a B label   (CC = EQ,NE,GE,...)
-"""
+# tham khao tu nguon file pdf nX-U16/100 Core Instruction Manual va nX-U8/100 Core Instruction Manual
 import re
 import sys
 
@@ -29,7 +9,6 @@ COND = {
     'PS': 0xC, 'NS': 0xD, 'AL': 0xE,
 }
 
-# (mnemonic) -> Rn,Rm opcode low nibble / imm8 opcode high nibble
 ALU_RR = {'ADD': 0x1, 'ADDC': 0x6, 'AND': 0x2, 'CMP': 0x7, 'CMPC': 0x5,
           'MOV': 0x0, 'OR': 0x3, 'XOR': 0x4, 'SUB': 0x8, 'SUBC': 0x9}
 ALU_IMM = {'ADD': 0x1, 'ADDC': 0x6, 'AND': 0x2, 'CMP': 0x7, 'CMPC': 0x5,
