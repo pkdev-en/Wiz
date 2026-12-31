@@ -1,3 +1,5 @@
+> Đường dẫn file đã đổi, xem STRUCTURE.md.
+
 
 
 <div align="center">
@@ -8,7 +10,7 @@
 
 Write `.wz` programs and compile them into calculator-ready ROM binaries.
 
-![Version](https://img.shields.io/badge/version-0.8-blue?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.0%20%7C%20beta-blue?style=for-the-badge)
 ![Language](https://img.shields.io/badge/language-Python-yellow?style=for-the-badge&logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Casio%20ClassWiz-green?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-GPL--3.0-6fd12a?style=for-the-badge&labelColor=0b1a06)
@@ -44,15 +46,15 @@ cd Wiz
 Compile a program:
 
 ```bash
-python3 build.py hello.wz
+python3 core/build.py hello.wz
 ```
 
 Choose a target:
 
 ```bash
-python3 build.py hello.wz --target cwii
-python3 build.py hello.wz --target cw
-python3 build.py hello.wz --target cwapp
+python3 core/build.py hello.wz --target cwii
+python3 core/build.py hello.wz --target cw
+python3 core/build.py hello.wz --target cwapp
 ```
 
 ## 🎯 Supported Targets
@@ -75,7 +77,7 @@ def main():
 Save as `hello.wz`, then compile:
 
 ```bash
-python3 build.py hello.wz
+python3 core/build.py hello.wz
 ```
 
 ## 📁 Project Structure
@@ -107,4 +109,12 @@ python3 build.py hello.wz
 <sub>Work in progress — hardware compatibility and features may vary by target.</sub>
 
 </div>
+
+## 🛠️ Custom ROM (fx-580VN X)
+
+```bash
+python3 custom_rom.py examples/mod_test.ini      # app, menu, SETUP, SHIFT+1 -> mod.bin
+python3 rop.py lc                                # ROP chain (rop/, hdcompiler, GPL-3.0)
+```
+
 

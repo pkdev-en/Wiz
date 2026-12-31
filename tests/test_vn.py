@@ -7,7 +7,8 @@
    assemble.
 """
 import os, re, sys, unicodedata
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'core'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'patcher'))
 import wizc
 from wizc import PRELUDE, PRELUDE_VN, WizError, decode_str
 from build import build_source

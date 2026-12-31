@@ -1,6 +1,7 @@
 """Wiz 0.2 regression tests (run: python3 tests/test_v02.py). Everything runs on the SIMULATOR."""
 import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'core'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'patcher'))
 from build import build_source
 from u8sim import U8
 from wizc import KEY_CONSTS

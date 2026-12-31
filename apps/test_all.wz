@@ -1,0 +1,295 @@
+# test_all.wz - test toan bo cu phap va thu vien Wiz tren cw, cwii, cwapp (580VN X)
+# Trang 0: ket qua PASS/FAIL cac nhom cu phap + tieng Viet
+# Trang 1: do hoa (line, rect, roundrect, circle, disc, ellipse, tri, filltri, hline, vline, clip)
+# Trang 2: sprite/draw + copy_rect + invert_rect + clear_rect + font co lon
+# Trang 3: bo nho/chuoi/heap/FS + phim bam + RTC/ticks
+# Dieu khien: TRAI/PHAI doi trang (cw/cwii/cwapp)
+
+const NUM_PAGES = 4
+const MAGIC = 0x5A
+
+rom tbl = [10, 20, 30, 40]
+rom8 bytes_tbl = [1, 2, 4, 8, 16]
+rom8 str_num = "-123"
+rom8 str_a = "wiz"
+rom8 str_b = "wiz"
+
+arr = [0] * 6
+pg = 0
+mg = 0
+lk = 0
+passed = 0
+total = 0
+m_ok = 0
+
+# ---- ham phu: tham so mac dinh, de quy, global, goto, asm
+def add_def(a, b=5, c=10):
+    return a + b + c
+
+def fact(n):
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+def chk(cond):
+    global passed, total
+    total += 1
+    if cond:
+        passed += 1
+        return 1
+    return 0
+
+def test_ops():
+    ok = 1
+    x = 12
+    y = 5
+    if x + y != 17 or x - y != 7 or x * y != 60:
+        ok = 0
+    if x / y != 2 or x // y != 2 or x % y != 2:
+        ok = 0
+    if (x & y) != 4 or (x | y) != 13 or (x ^ y) != 9:
+        ok = 0
+    if (3 << 2) != 12 or (24 >> 2) != 6 or (~0) != -1:
+        ok = 0
+    z = 10
+    z += 5
+    z -= 3
+    z *= 2
+    z /= 4
+    z %= 5
+    z |= 8
+    z &= 11
+    z ^= 1
+    z <<= 1
+    z >>= 1
+    if z != 8:
+        ok = 0
+    if not (1 < 2 < 5) or (1 < 5 < 2):
+        ok = 0
+    if not (True and not False):
+        ok = 0
+    return chk(ok)
+
+def test_flow():
+    ok = 1
+    s = 0
+    for i in range(5):
+        if i == 2:
+            continue
+        s += i
+    if s != 8:
+        ok = 0
+    s = 0
+    for i in range(10, 0, -3):
+        s += i
+    if s != 22:
+        ok = 0
+    w = 0
+    while True:
+        w += 1
+        if w == 4:
+            break
+    if w != 4:
+        ok = 0
+    # goto + nhan cuc bo
+    g = 0
+    goto skip_g
+    g = 99
+skip_g:
+    if g != 0:
+        ok = 0
+    # elif / else
+    v = 2
+    if v == 1:
+        ok = 0
+    elif v == 2:
+        pass
+    else:
+        ok = 0
+    return chk(ok)
+
+def test_funcs_data():
+    ok = 1
+    if add_def(1) != 16 or add_def(1, 2) != 13 or add_def(1, 2, 3) != 6:
+        ok = 0
+    if fact(5) != 120:
+        ok = 0
+    if tbl[2] != 30 or bytes_tbl[4] != 16:
+        ok = 0
+    arr[0] = 7
+    arr[1] = 3
+    arr[1] += arr[0]
+    if arr[1] != 10:
+        ok = 0
+    if abs(-9) != 9 or min(3, 7) != 3 or max(3, 7) != 7:
+        ok = 0
+    if clamp(15, 0, 10) != 10 or sign(-4) != -1 or sign(0) != 0 or sign(8) != 1:
+        ok = 0
+    srand(42)
+    r = rand(10)
+    if r < 0 or r >= 10:
+        ok = 0
+    return chk(ok)
+
+def test_str_mem_fs():
+    ok = 1
+    if strlen(str_a) != 3 or strcmp(str_a, str_b) != 0 or atoi(str_num) != -123:
+        ok = 0
+    p = alloc(16)
+    if p == 0:
+        return chk(0)
+    itoa(p, -42, 10)
+    if peek(p) != 45 or peek(p + 1) != 52 or peek(p + 2) != 50 or peek(p + 3) != 0:
+        ok = 0
+    p[0] = 0x33
+    if p[0] != 0x33:
+        ok = 0
+    pokew(p + 2, 0x1234)
+    if peekw(p + 2) != 0x1234:
+        ok = 0
+    # RAM filesystem tren heap
+    if f_save("t", p, 4) != 1 or f_exists("t") != 1:
+        ok = 0
+    q = alloc(8)
+    if q == 0:
+        free(p)
+        return chk(0)
+    n = f_load("t", q, 8)
+    if n != 4 or peek(q) != 0x33 or peekw(q + 2) != 0x1234:
+        ok = 0
+    if f_remove("t") != 1 or f_exists("t") != 0:
+        ok = 0
+    free(q)
+    free(p)
+    return chk(ok)
+
+def run_tests():
+    global passed, total, m_ok
+    passed = 0
+    total = 0
+    m_ok = 0
+    if test_ops():
+        m_ok |= 1
+    if test_flow():
+        m_ok |= 2
+    if test_funcs_data():
+        m_ok |= 4
+    if test_str_mem_fs():
+        m_ok |= 8
+
+def draw_p0():
+    print(2, 4, "WIZ TEST ", passed, "/", total)
+    if m_ok & 1:
+        text(2, 16, "OP/CMP/BIT : OK")
+    else:
+        text(2, 16, "OP/CMP/BIT : FAIL")
+    if m_ok & 2:
+        text(2, 26, "FLOW/GOTO  : OK")
+    else:
+        text(2, 26, "FLOW/GOTO  : FAIL")
+    if m_ok & 4:
+        text(2, 36, "FN/TBL/MATH: OK")
+    else:
+        text(2, 36, "FN/TBL/MATH: FAIL")
+    if m_ok & 8:
+        text(2, 46, "STR/HEAP/FS: OK")
+    else:
+        text(2, 46, "STR/HEAP/FS: FAIL")
+    text(114, 16, "Xin chào!")
+    text(114, 28, "Tiếng Việt")
+    text(114, 40, "Ắ Ề Ở Ữ Ậ")
+    print(114, 52, "PG ", pg + 1, "/", NUM_PAGES)
+
+def draw_p1():
+    text(2, 0, "GFX PRIMITIVES")
+    line(2, 10, 42, 30)
+    hline(2, 42, 34)
+    vline(46, 10, 35)
+    rect(52, 10, 22, 16)
+    fillrect(78, 10, 18, 16)
+    roundrect(100, 10, 24, 16, 4)
+    circle(140, 18, 8)
+    disc(164, 18, 7)
+    ellipse(26, 48, 18, 10)
+    fillellipse(70, 48, 16, 9)
+    tri(100, 58, 116, 36, 132, 58)
+    filltri(140, 58, 156, 36, 172, 58)
+    clip(0, 0, 192, 63)
+
+def draw_p2():
+    text(2, 0, "SPRITE/RECT/FONTZ")
+    # icon 8x8 bang draw() (compile-time sprite)
+    draw(6, 14, 8, 8, "3C 42 A5 81 A5 99 42 3C")
+    copy_rect(6, 14, 8, 8, 22, 14)
+    invert_rect(22, 14, 8, 8)
+    fillrect(38, 14, 16, 8)
+    clear_rect(41, 16, 10, 4)
+    pixel(64, 18, 1)
+    if getpixel(64, 18):
+        text(72, 14, "GETPX OK")
+    else:
+        text(72, 14, "GETPX FAIL")
+    print(4, 34, 16, 12, "Ắ ", 99)
+
+def draw_p3():
+    text(2, 4, "SYS / KEYS / RTC")
+    print(2, 16, "TICKS: ", ticks())
+    print(2, 26, "KEY  : ", key())
+    print(2, 36, "PG   : ", pg + 1, "/", NUM_PAGES)
+    for cwapp:
+        asm "NOP"
+        text(2, 48, "MODE : CWAPP 580")
+    for cw:
+        text(2, 48, "MODE : CW 906")
+    for cwii:
+        text(2, 48, "MODE : CWII 909")
+
+def draw_cur():
+    clear()
+    if pg == 0:
+        draw_p0()
+    elif pg == 1:
+        draw_p1()
+    elif pg == 2:
+        draw_p2()
+    else:
+        draw_p3()
+    flip()
+
+for cwapp
+def main():
+    global mg, pg
+    if mg != MAGIC:
+        mg = MAGIC
+        pg = 0
+        run_tests()
+    if pressed(K_LEFT):
+        pg = (pg + NUM_PAGES - 1) % NUM_PAGES
+    if pressed(K_RIGHT):
+        pg = (pg + 1) % NUM_PAGES
+    draw_cur()
+    delay(2)
+
+for cw, cwii
+def main():
+    global pg, lk
+    buffered(1)
+    run_tests()
+    pg = 0
+    lk = 0
+    draw_cur()
+    while True:
+        k = 0
+        if key_down(K_LEFT):
+            k = 1
+        elif key_down(K_RIGHT):
+            k = 2
+        if k != lk:
+            lk = k
+            if k == 1:
+                pg = (pg + NUM_PAGES - 1) % NUM_PAGES
+                draw_cur()
+            elif k == 2:
+                pg = (pg + 1) % NUM_PAGES
+                draw_cur()
+        delay(2)

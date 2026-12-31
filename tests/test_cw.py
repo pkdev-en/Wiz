@@ -1,7 +1,8 @@
 """Wiz 0.4 tests: `for cwii` / `for cw` sections, ML620906 target, boot translation, 1-plane runtime."""
 import os, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, '..'))
+sys.path.insert(0, os.path.join(HERE, '..', 'core'))
+sys.path.insert(0, os.path.join(HERE, '..', 'patcher'))
 from build import build_source
 from u8sim import U8
 from u8asm import Assembler
@@ -200,7 +201,7 @@ check('cw key table: 49 keys, all scan codes unique and 0..63',
 # ---------------------------------------------------------------- command line
 tmp = tempfile.mkdtemp()
 def cli(*args):
-    r = subprocess.run([sys.executable, os.path.join(HERE, '..', 'build.py')] + list(args), capture_output=True, text=True, cwd=tmp)
+    r = subprocess.run([sys.executable, os.path.join(HERE, '..', 'core', 'build.py')] + list(args), capture_output=True, text=True, cwd=tmp)
     return r.returncode, r.stdout + r.stderr
 open(os.path.join(tmp, 'both.wz'), 'w').write(DUAL)
 open(os.path.join(tmp, 'plain.wz'), 'w').write(TRIV)

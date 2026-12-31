@@ -1,0 +1,286 @@
+;replacing ratio mode in fx-580vnx
+;begins at 3:1000H
+
+type(ML620906)
+model	large
+romwindow 0, 0cfffh
+
+_clear_DDD4			EQU 0:8C60H
+_line_print			EQU 0:8F7EH
+_render_DDD4		EQU 0:947CH
+_render_stat_bar 	EQU 0:94FEH
+_delay				EQU 0:9F3AH
+_shutdown			EQU 0:9EE8H
+_enter				EQU 0:0AC30H
+_leave				EQU 0:0AC38H
+_hex_byte			EQU 2:4010H
+_convert_keycode	EQU 2:9892H
+_display_menu		EQU 2:0AD4CH
+_display_settings	EQU 2:0D5B8H
+_zero_KO			EQU  (0<<16)+0A16AH
+_get_keycode		EQU 2:0F5E8H
+
+press_ac_str		EQU 1B18H
+keytable			EQU 83DAH
+
+cseg	#3	at	1000h
+
+_hex_editor_mode:
+	push	lr
+	push	xr4
+	mov	r4,	#0
+	st	r4,	0D110h
+	bal	_$start
+_$ret_main:
+	bl	_restore_SFR
+	pop	xr4
+	pop	pc
+
+_$start:
+
+	bl	_hex_editor
+
+	bal	_$ret_main
+
+_hex_editor:
+	push	lr
+	bl	_enter
+	add	sp,	#-6
+	mov	bp,	sp
+	mov	r0,	#0
+	st	r0,	0EAF0h		;cờ tắt SHIFT: mặc định 0 = SHIFT bật
+	gjmp	_$full_repaint
+_$hexed_loop:
+	mov	er0,	#0
+	st	er0,	[bp]
+	mov	r0,	#1
+	st	er0,	04h[bp]
+	mov	er0,	bp
+	bl	_get_keycode_pri
+	mov	r0,	r0
+	bne	_$has_key_press
+	mov	er0,	#0
+	st	er0,	0D150h
+	gjmp	_$refresh
+
+_$has_key_press:
+	l	er0,	[bp]
+	l	er2,	0D150h
+	cmp	er0,	er2
+	gbeq	_$refresh
+	st	er0,	0D150h
+	mov	r0,	#0
+	st	r0,	04h[bp]
+	mov	er0,	bp
+	mov	r2,	#BYTE1 keytable
+	mov	r3,	#BYTE2 keytable
+	bl	_convert_keycode
+	cmp	r1,	#0FCh
+	gbne	_$refresh
+	cmp	r0,	#28h
+	gbeq	_$alpha
+	cmp	r0,	#29h
+	gbeq	_$shift
+	cmp	r0,	#26h
+	gbeq	_$ac
+	cmp	r0,	#24h
+	gbne	_$refresh
+;if menu pressed
+	tb	0D110h.2
+	gbne	_$refresh
+	bl	_menu_handle
+	cmp	r0,	#0
+	gbne	_$hexed_ret
+	gjmp	_$full_repaint
+
+_$shift:
+	l	r0,	0EAF0h
+	cmp	r0,	#0
+	gbne	_$refresh		;app ghi khác 0 vào EAF0h -> bỏ qua SHIFT
+	rb	0D110h.2
+	l	r0,	0D110h
+	xor	r0,	#8
+	st	r0,	0D110h
+	gjmp	_$refresh_stat_bar
+
+_$alpha:
+	rb	0D110h.3
+	l	r0,	0D110h
+	xor	r0,	#4
+	st	r0,	0D110h
+	gjmp	_$refresh_stat_bar
+
+_$ac:
+	tb	0D110h.3
+	gbeq	_$refresh
+	bl	_shutdown
+	gjmp	_$refresh
+
+_$full_repaint:
+	mov	r0,	#1
+	gjmp	_$repaint
+_$refresh_stat_bar:
+	bl	_render_stat_bar
+	mov	r0,	#1
+	st	r0,	04h[bp]
+_$refresh:
+	mov	r0,	#0
+_$repaint:
+	l	r2,	04h[bp]
+	bne	_$keep_stat
+	mov	r2,	#0
+	st	r2,	0D110h
+_$keep_stat:
+	push	r0
+	bl	_repaint
+	add	sp,	#2
+	gjmp	_$hexed_loop
+	
+_$hexed_ret:
+	b	_leave
+_menu_handle:
+	push	lr
+;backup the SFRs related to the timer
+	l	r0,	0F00Ah
+	push	r0
+	l	er0,	0F010h
+	push	er0
+	l	r0,	0F018h
+	push	r0
+	l	er0,	0F020h
+	push	er0
+	l	er0,	0F024h
+	push	er0
+	l	r0,	0F028h
+	push	r0
+	bl	_restore_SFR
+
+;also handle settings menu here
+	mov	r0,	#0
+	st	r0,	0D142h
+	st	r0,	0D164h
+	st	r0,	0D165h
+	tb	0D110h.3
+	bne	_$settings
+	mov	r0,	#1
+	st	r0,	0D113h
+	mov	r0,	#0
+	st	r0,	0D110h
+	bl	_display_menu	;2:63C8
+	bal	_$menu_ret
+_$settings:
+	mov	r0,	#2
+	st	r0,	0D113h
+	mov	r0,	#0
+	st	r0,	0D110h
+	bl	_display_settings	;2:88EE
+	mov	r0,	#0
+
+_$menu_ret:
+	mov	r2,	r0
+	mov	r0,	#0
+	st	r0,	0D113h
+
+	pop	r0
+	st	r0,	0F028h
+	pop	er0
+	st	er0,	0F024h
+	pop	er0
+	st	er0,	0F020h
+	pop	r0
+	st	r0,	0F018h
+	pop	er0
+	st	er0,	0F010h
+	pop	r0
+	st	r0,	0F00Ah
+
+	mov	r0,	r2
+	pop	pc
+
+_repaint:
+	push	lr
+	bl	_enter
+	add	sp,	#-8
+	mov	bp,	sp
+	l	r0,	10h[fp]
+	beq	_$skip_hello
+	mov	r0,	#0
+	st	r0,	0D138h
+	mov	r0,	#1
+	st	r0,	0D139h
+	mov	r0,	#0Ah
+	st	r0,	0D137h
+	bl	_clear_DDD4
+	mov	r0,	#68h	;'h'
+	st	r0,	[bp]
+	mov	r0,	#65h	;'e'
+	st	r0,	01h[bp]
+	mov	r0,	#6Ch	;'l'
+	st	r0,	02h[bp]
+	st	r0,	03h[bp]
+	mov	r0,	#6Fh	;'o'
+	st	r0,	04h[bp]
+	mov	r0,	#0
+	st	r0,	05h[bp]
+	mov	r0,	#2
+	mov	r1,	#2
+	mov	er2,	bp
+	bl	_line_print
+	bl	_render_DDD4
+_$skip_hello:
+	bl	_render_stat_bar
+	b	_leave
+
+_restore_SFR:
+	mov	r0,	#1
+	st	r0,	0F00Ah
+	mov	er0,	#22h
+	st	er0,	0F010h
+	mov	r0,	#3
+	st	r0,	0F018h
+	mov	r0,	#17h
+	st	r0,	0F028h
+	rt
+
+;_get_keycode_pri: giống _get_keycode (er0 = buffer 2 byte, r0 = 1 nếu có phím) nhưng ưu tiên
+;phím chức năng: quét hàng 10h (MENU/AC), 01h (SHIFT), 02h (ALPHA) TRƯỚC, nên MENU vẫn nhận được
+;khi đang giữ phím mũi tên (hàng 04h/08h). Không có thì quét thường bằng _get_keycode.
+_get_keycode_pri:
+	push	lr
+	push	er8
+	mov	er8,	er0
+	mov	r1,	#10h
+	bl	_$kp_try
+	mov	r0,	r0
+	bne	_$kp_done
+	mov	r1,	#01h
+	bl	_$kp_try
+	mov	r0,	r0
+	bne	_$kp_done
+	mov	r1,	#02h
+	bl	_$kp_try
+	mov	r0,	r0
+	bne	_$kp_done
+	mov	er0,	er8
+	bl	_get_keycode
+	bal	_$kp_ret
+_$kp_done:
+	bl	_zero_KO
+	mov	r0,	#1
+_$kp_ret:
+	pop	er8
+	pop	pc
+
+_$kp_try:
+	st	r1,	0F046h
+	l	r0,	0F040h
+	cmp	r0,	#255
+	beq	_$kp_none
+	st	r1,	01h[er8]
+	xor	r0,	#255
+	st	r0,	[er8]
+	mov	r0,	#1
+	rt
+_$kp_none:
+	mov	r0,	#0
+	rt

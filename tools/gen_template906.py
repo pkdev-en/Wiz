@@ -69,7 +69,7 @@ def main():
     for n, (v, why) in INFERRED.items():
         header.append(';   %-7s = %-9s %s' % (n, v, why))
     header.append('')
-    open(os.path.join(HERE, '..', 'template_ML620906.asm'), 'w').write('\n'.join(header) + '\n' + text)
+    open(os.path.join(HERE, '..', 'core', 'template_ML620906.asm'), 'w').write('\n'.join(header) + '\n' + text)
     print('translated names:', ', '.join(sorted(used)))
     missing = set(table) - used
     print('unused table entries:', ', '.join(sorted(missing)) or 'none')

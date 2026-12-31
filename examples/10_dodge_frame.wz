@@ -1,0 +1,121 @@
+# Dodge (kieu khung mode): main() = MOT khung hinh, tra ve ngay. Khung asm lo phim/menu.
+# Build: python3 patch_menu.py rom.bin examples/10_dodge_frame.wz out.bin --frame frame_580hexeditor.txt --dispatch
+# Trai/phai = ne 3 khoi roi. 3 mang. EXE = choi lai. MENU = menu may. SHIFT+AC = tat may.
+const W = 192
+const H = 64
+const TOP = 8
+const PW = 24
+const PY = 58
+const BS = 6
+
+inited = 0
+over = 0
+px = 84
+b1x = 0
+b1y = 0
+b2x = 0
+b2y = 0
+b3x = 0
+b3y = 0
+score = 0
+lives = 3
+spd = 1
+
+def rx():
+    return 2 + rand(W - BS - 4)
+
+def hit(bx, by):
+    if px + PW <= bx or bx + BS <= px:
+        return 0
+    if by + BS <= PY or PY + 3 <= by:
+        return 0
+    return 1
+
+def reset():
+    global px, b1x, b1y, b2x, b2y, b3x, b3y, score, lives, spd, over
+    px = 84
+    score = 0
+    lives = 3
+    spd = 1
+    over = 0
+    b1x = rx()
+    b1y = TOP + 1
+    b2x = rx()
+    b2y = TOP + 20
+    b3x = rx()
+    b3y = TOP + 38
+
+def play():
+    global px, b1x, b1y, b2x, b2y, b3x, b3y, score, lives, spd, over
+    if key_down(K_LEFT):
+        px = max(px - 3, 1)
+    if key_down(K_RIGHT):
+        px = min(px + 3, W - PW - 1)
+
+    b1y += spd
+    b2y += spd
+    b3y += spd
+
+    if hit(b1x, b1y):
+        lives -= 1
+        b1x = rx()
+        b1y = TOP + 1
+    if hit(b2x, b2y):
+        lives -= 1
+        b2x = rx()
+        b2y = TOP + 1
+    if hit(b3x, b3y):
+        lives -= 1
+        b3x = rx()
+        b3y = TOP + 1
+    if b1y >= H:
+        score += 1
+        b1x = rx()
+        b1y = TOP + 1
+    if b2y >= H:
+        score += 1
+        b2x = rx()
+        b2y = TOP + 1
+    if b3y >= H:
+        score += 1
+        b3x = rx()
+        b3y = TOP + 1
+
+    spd = 1
+    if score >= 8:
+        spd = 2
+    if score >= 20:
+        spd = 3
+    if score >= 40:
+        spd = 4
+    if lives <= 0:
+        over = 1
+
+    clear()
+    print(2, 0, "Score ", score)
+    print(120, 0, "Lives ", lives)
+    rect(0, TOP, W, H - TOP)
+    fillrect(px, PY, PW, 3)
+    fillrect(b1x, b1y, BS, BS)
+    fillrect(b2x, b2y, BS, BS)
+    fillrect(b3x, b3y, BS, BS)
+    flip()
+    delay(3)
+
+def main():
+    global inited
+    if inited == 0:
+        inited = 1
+        srand(ticks())
+        buffered(1)
+        reset()
+    if over == 1:
+        clear()
+        text(48, 16, "GAME OVER")
+        print(48, 30, "Score ", score)
+        text(24, 48, "EXE = CHOI LAI")
+        flip()
+        if key_down(K_EXE):
+            reset()
+    else:
+        play()

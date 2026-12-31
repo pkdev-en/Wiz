@@ -8,7 +8,8 @@ Syntax under test:
   char(x, y, c, cao, dai)
 The glyphs are the 6x8 font resampled nearest-neighbour, so integer multiples are exact pixel doubling."""
 import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'core'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'patcher'))
 from build import build_source
 from u8sim import U8
 from wizc import WizError

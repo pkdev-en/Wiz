@@ -1,6 +1,7 @@
 """cwapp target: a Wiz program living in segment 3 (patched into a firmware). Run from the wiz/ folder."""
 import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'core'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'patcher'))
 from build import build_source
 from u8sim import U8
 from wizc import key_consts
@@ -38,7 +39,7 @@ for rp in ('/mnt/user-data/uploads/bro.bin', os.path.join(os.path.dirname(__file
     if os.path.exists(rp):
         import subprocess
         out = '/tmp/_cwapp_patched.bin'
-        r = subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), '..', 'patch_menu.py'), rp, os.path.join(os.path.dirname(__file__), '..', 'examples', '10_app_hello.wz'), out], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), '..', 'patcher', 'patch_menu.py'), rp, os.path.join(os.path.dirname(__file__), '..', 'examples', '10_app_hello.wz'), out], capture_output=True, text=True)
         check('patch_menu.py runs on the sample ROM', r.returncode == 0, r.stdout + r.stderr)
         pr = open(out, 'rb').read(); orig = open(rp, 'rb').read()
         diff = [i for i in range(len(orig)) if orig[i] != pr[i]]
