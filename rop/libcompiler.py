@@ -8,11 +8,159 @@ except ImportError:
         RESET_ALL = ''
     Fore = _NoColor()
     Style = _NoColor()
+import ctypes
 import os
 import re
 import sys
+from collections import defaultdict
 from text import char_to_hex  # Import char_to_hex từ file text.py
 from functools import lru_cache
+
+# Optional zero-dependency Rust accelerator (build via: python rop/native/build.py)
+class _AddrVec(ctypes.Structure):
+    _fields_ = [
+        ('ptr', ctypes.POINTER(ctypes.c_uint32)),
+        ('len', ctypes.c_size_t),
+        ('cap', ctypes.c_size_t),
+    ]
+
+def _load_accel():
+    if os.environ.get('WIZ_NO_RUST') == '1':
+        return None
+    here = os.path.dirname(os.path.abspath(__file__))
+    if sys.platform == 'win32':
+        names = ('wiz_rop_accel.dll',)
+    elif sys.platform == 'darwin':
+        names = ('libwiz_rop_accel.dylib',)
+    else:
+        names = ('libwiz_rop_accel.so',)
+    for nm in names:
+        path = os.path.join(here, 'native', nm)
+        if not os.path.isfile(path):
+            continue
+        try:
+            lib = ctypes.CDLL(path)
+            lib.wiz_disas_load.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+            lib.wiz_disas_load.restype = ctypes.c_void_p
+            lib.wiz_disas_len.argtypes = [ctypes.c_void_p]
+            lib.wiz_disas_len.restype = ctypes.c_size_t
+            lib.wiz_disas_get.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_size_t)]
+            lib.wiz_disas_get.restype = ctypes.c_void_p
+            lib.wiz_disas_free.argtypes = [ctypes.c_void_p]
+            lib.wiz_disas_free.restype = None
+
+            lib.wiz_rom_build.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+            lib.wiz_rom_build.restype = ctypes.c_void_p
+            lib.wiz_rom_find_eq.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_size_t]
+            lib.wiz_rom_find_eq.restype = ctypes.POINTER(_AddrVec)
+            lib.wiz_rom_opt_gadget.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+            lib.wiz_rom_opt_gadget.restype = ctypes.POINTER(_AddrVec)
+            lib.wiz_addrvec_free.argtypes = [ctypes.POINTER(_AddrVec)]
+            lib.wiz_addrvec_free.restype = None
+            lib.wiz_rom_free.argtypes = [ctypes.c_void_p]
+            lib.wiz_rom_free.restype = None
+            return lib
+        except OSError:
+            return None
+    return None
+
+_ACCEL = _load_accel()
+
+class _RustDisasView:
+    def __init__(self, lib, handle):
+        self._handle = handle
+        self._len = lib.wiz_disas_len(handle)
+        self._get = lib.wiz_disas_get
+        self._free = lib.wiz_disas_free
+        self._cache = {}
+        self._out_len = ctypes.c_size_t(0)
+
+    def __len__(self):
+        return self._len
+
+    def __bool__(self):
+        return self._len > 0
+
+    def __getitem__(self, addr):
+        if addr < 0 or addr >= self._len:
+            raise IndexError(addr)
+        hit = self._cache.get(addr)
+        if hit is not None:
+            return hit
+        ptr = self._get(self._handle, addr, ctypes.byref(self._out_len))
+        if not ptr or self._out_len.value == 0:
+            val = ''
+        else:
+            val = ctypes.string_at(ptr, self._out_len.value).decode('utf-8', 'replace')
+        self._cache[addr] = val
+        return val
+
+    def __del__(self):
+        h = getattr(self, '_handle', None)
+        if h:
+            self._handle = None
+            self._free(h)
+
+class _DictDisasView:
+    def __init__(self, mapping, logical_len):
+        self._map = mapping
+        self._len = logical_len
+
+    def __len__(self):
+        return self._len
+
+    def __bool__(self):
+        return self._len > 0
+
+    def __getitem__(self, addr):
+        if addr < 0 or addr >= self._len:
+            raise IndexError(addr)
+        return self._map.get(addr, '')
+
+class _RustRomHandle:
+    def __init__(self, lib, rom_bytes):
+        self._handle = lib.wiz_rom_build(rom_bytes, len(rom_bytes))
+        self._free = lib.wiz_rom_free
+        self._find_eq = lib.wiz_rom_find_eq
+        self._opt_gadget = lib.wiz_rom_opt_gadget
+        self._av_free = lib.wiz_addrvec_free
+
+    def _unpack_and_free(self, av_ptr):
+        if not av_ptr:
+            return set()
+        try:
+            av = av_ptr.contents
+            n = av.len
+            if n == 0 or not av.ptr:
+                return set()
+            arr = (ctypes.c_uint32 * n).from_address(ctypes.addressof(av.ptr.contents))
+            return set(arr)
+        finally:
+            self._av_free(av_ptr)
+
+    def find_eq(self, q):
+        if not q:
+            return set()
+        n = len(q)
+        buf = (ctypes.c_uint32 * n)(*q)
+        return self._unpack_and_free(self._find_eq(self._handle, buf, n))
+
+    def opt_gadget(self, gadget):
+        return self._unpack_and_free(self._opt_gadget(self._handle, gadget, len(gadget)))
+
+    def __del__(self):
+        h = getattr(self, '_handle', None)
+        if h:
+            self._handle = None
+            self._free(h)
+
+_rust_rom_bytes = None
+_rust_rom_handle = None
+_py_rom_bytes = None
+_py_cf = None
+_RE_B_ABS = re.compile(rb'\x00[\xf0-\xff]')
+_RE_BL_ABS = re.compile(rb'\x01[\xf0-\xff]')
+_RE_BC_AL = re.compile(rb'\xce')
 
 # max_call_adr = 0x1ffff
 max_call_adr = 0xfffff
@@ -271,18 +419,40 @@ def get_disassembly(filename):
         disasm = []
         _has_disasm = False
         return False
-    with open(filename, 'r', encoding='u8') as f:
-        data = f.read().splitlines()
+    if _ACCEL is not None:
+        pb = os.fsencode(filename)
+        handle = _ACCEL.wiz_disas_load(pb, len(pb))
+        if handle:
+            disasm = _RustDisasView(_ACCEL, handle)
+            _has_disasm = True
+            return True
+    with open(filename, 'rb') as f:
+        raw = f.read()
 
-    line_regex = re.compile(r'\t(.*?)\s*; ([0-9a-fA-F]*) \|')
-    disasm = []
-    for line in data:
-        match = line_regex.match(line)  # match prefix
-        if match:
-            addr = int(match[2], 16)
-            if addr >= len(disasm):
-                disasm.extend([''] * (addr - len(disasm) + 1))
-            disasm[addr] = match[1]
+    mapping = {}
+    max_plus_1 = 0
+    for line in raw.split(b'\n'):
+        if line and line[0] == 9:  # leading '\t'
+            search_from = 1
+            while search_from < len(line):
+                sep = line.find(b'; ', search_from)
+                if sep == -1:
+                    break
+                bar = line.find(b' |', sep + 2)
+                if bar != -1:
+                    addr_b = line[sep + 2:bar]
+                    if addr_b:
+                        try:
+                            addr = int(addr_b, 16)
+                        except ValueError:
+                            search_from = sep + 2
+                            continue
+                        mapping[addr] = line[1:sep].rstrip(b' \t\r\x0b\x0c').decode('utf-8', 'replace')
+                        if addr + 1 > max_plus_1:
+                            max_plus_1 = addr + 1
+                        break
+                search_from = sep + 2
+    disasm = _DictDisasView(mapping, max_plus_1)
     _has_disasm = True
     return True
 
@@ -1019,33 +1189,54 @@ def get_rom(x, optional=False):
     else:
         raise TypeError
 
-def find_equivalent_addresses(rom: bytes, q: set):
-    # handles BL / POP PC, BC AL, B
-    from collections import defaultdict
-    comefrom = defaultdict(list)  # adr -> list of comefrom addresses
-    n = len(rom)
+def _get_rust_rom(rom_bytes: bytes):
+    global _rust_rom_bytes, _rust_rom_handle
+    if _rust_rom_bytes is not rom_bytes or _rust_rom_handle is None:
+        h = _RustRomHandle(_ACCEL, rom_bytes)
+        if not h._handle:
+            return None
+        _rust_rom_bytes = rom_bytes
+        _rust_rom_handle = h
+    return _rust_rom_handle
 
-    for i in range(0, n - 1, 2):  # BC AL (within the same 64 KB code segment)
-        if rom[i + 1] == 0xce:
-            offset = rom[i]
+def _get_py_comefrom(rom_bytes):
+    global _py_rom_bytes, _py_cf
+    immutable = isinstance(rom_bytes, bytes)
+    if immutable and _py_rom_bytes is rom_bytes and _py_cf is not None:
+        return _py_cf
+    cf = defaultdict(list)
+    n = len(rom_bytes)
+    for m in _RE_BC_AL.finditer(rom_bytes):  # BC AL (within the same 64 KB code segment)
+        i = m.start() - 1
+        if i >= 0 and (i & 1) == 0:
+            offset = rom_bytes[i]
             if offset >= 128:
                 offset -= 256
-            comefrom[(i & 0xF0000) | ((i + (offset + 1) * 2) & 0xffff)].append(i)
+            cf[(i & 0xF0000) | ((i + (offset + 1) * 2) & 0xffff)].append(i)
+    for m in _RE_B_ABS.finditer(rom_bytes):  # B abs20
+        i = m.start()
+        if (i & 1) == 0 and i + 3 < n:
+            cf[(rom_bytes[i + 1] & 0x0f) << 16 | rom_bytes[i + 3] << 8 | rom_bytes[i + 2]].append(i)
+    for m in _RE_BL_ABS.finditer(rom_bytes):  # BL abs20 ; POP PC (0xF28E -> bytes 8E F2)
+        i = m.start()
+        if (i & 1) == 0 and i + 5 < n and rom_bytes[i + 4] == 0x8e and rom_bytes[i + 5] == 0xf2:
+            cf[(rom_bytes[i + 1] & 0x0f) << 16 | rom_bytes[i + 3] << 8 | rom_bytes[i + 2]].append(i)
+    if immutable:
+        _py_rom_bytes = rom_bytes
+        _py_cf = cf
+    return cf
 
-    for i in range(0, n - 3, 2):  # B abs20
-        if rom[i] == 0x00 and (rom[i + 1] & 0xf0) == 0xf0:
-            comefrom[(rom[i + 1] & 0x0f) << 16 | rom[i + 3] << 8 | rom[i + 2]].append(i)
-
-    for i in range(0, n - 5, 2):  # BL abs20 ; POP PC (0xF28E -> bytes 8E F2)
-        if (
-                rom[i] == 0x01 and
-                (rom[i + 1] & 0xf0) == 0xf0 and
-                rom[i + 4] == 0x8e and
-                rom[i + 5] == 0xf2):
-            comefrom[(rom[i + 1] & 0x0f) << 16 | rom[i + 3] << 8 | rom[i + 2]].append(i)
-
-    ans = set()
+def find_equivalent_addresses(rom: bytes, q: set):
+    # handles BL / POP PC, BC AL, B
     q = set(q)
+    if _ACCEL is not None and isinstance(rom, bytes):
+        if all(0 <= a <= 0xFFFFFFFF for a in q):
+            rh = _get_rust_rom(rom)
+            if rh is not None:
+                return rh.find_eq(q)
+
+    comefrom = _get_py_comefrom(rom)
+    ans = set()
     while q:
         adr = q.pop()
         if adr in ans:
@@ -1059,6 +1250,10 @@ def find_equivalent_addresses(rom: bytes, q: set):
 
 def optimize_gadget_f(rom: bytes, gadget: bytes) -> set:
     assert len(gadget) % 2 == 0
+    if _ACCEL is not None and isinstance(rom, bytes) and isinstance(gadget, bytes):
+        rh = _get_rust_rom(rom)
+        if rh is not None:
+            return rh.opt_gadget(gadget)
     q = set()  # pending addresses
 
     # C-level substring search; only accept 2-byte aligned instruction boundaries

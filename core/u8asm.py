@@ -60,18 +60,28 @@ _RE_SPLIT_OP = re.compile(r',(?![^\[]*\])')
 _RE_INT = re.compile(r'^[+-]?\d+$')
 
 
+_REGS = {}
+for _i in range(16):
+    _REGS[f'r{_i}'] = _REGS[f'R{_i}'] = _i
+_EREGS = {}
+for _i in range(0, 16, 2):
+    _EREGS[f'er{_i}'] = _EREGS[f'ER{_i}'] = _i
+_BC_MAP = {'B' + _k: _v for _k, _v in COND.items()}
+_JC_MAP = {'J' + _k: _v for _k, _v in COND.items() if _k != 'AL'}
+_GB_MAP = {'GB' + _k: 'J' + _k for _k in COND if _k != 'AL'}
+_SIMPLE_INSNS = {'NOP': 0xFE8F, 'RT': 0xFE1F, 'RTI': 0xFE0F, 'BRK': 0xFFFF,
+                 'EI': 0xED08, 'DI': 0xEBF7, 'SC': 0xED80, 'RC': 0xEB7F,
+                 'CPLC': 0xFECF, 'INC': 0xFE2F, 'DEC': 0xFE3F}
+
+
 def _reg(tok):
-    m = _RE_REG.fullmatch(tok)
-    if m and int(m.group(1)) < 16:
-        return int(m.group(1))
-    return None
+    v = _REGS.get(tok)
+    return v if v is not None else _REGS.get(tok.upper())
 
 
 def _ereg(tok):
-    m = _RE_EREG.fullmatch(tok)
-    if m and int(m.group(1)) < 16 and int(m.group(1)) % 2 == 0:
-        return int(m.group(1))
-    return None
+    v = _EREGS.get(tok)
+    return v if v is not None else _EREGS.get(tok.upper())
 
 
 class Assembler:
@@ -85,12 +95,18 @@ class Assembler:
     # ---- expression evaluation -------------------------------------
     def ev(self, s, final):
         s = s.strip()
-        if _RE_INT.match(s):
-            return int(s)
-        if s.startswith(('0x', '0X')) and all(c in '0123456789abcdefABCDEF' for c in s[2:]) and len(s) > 2:
-            return int(s, 16)
         if s in self.syms:
             return self.syms[s]
+        if s and s[0] in '0123456789+-':
+            if s.isascii() and s.isdigit():
+                return int(s)
+            if _RE_INT.match(s):
+                return int(s)
+            if len(s) > 2 and s[0] == '0' and s[1] in 'xX':
+                try:
+                    return int(s, 16)
+                except ValueError:
+                    pass
         s = _RE_HEX_H.sub(lambda m: str(int(m.group(1), 16)), s)
         s = _RE_HEX_0X.sub(lambda m: str(int(m.group(1), 16)), s)
 
@@ -129,24 +145,23 @@ class Assembler:
 
     def _encode1(self, mn, ops, pc, final, site=None):
         # Lexide long-branch spellings: GJMP = B, GBcc = long conditional jump (= Jcc here)
+        mn = mn.upper()
         if mn == 'GJMP':
             mn = 'B'
-        elif _RE_GB.fullmatch(mn):
-            mn = 'J' + mn[2:]
-        mn = mn.upper()
+        else:
+            mapped = _GB_MAP.get(mn)
+            if mapped is not None:
+                mn = mapped
         n = len(ops)
 
         def imm(tok):
             return self.ev(tok.lstrip('#'), final)
 
         # --- no operand ---
-        simple = {'NOP': 0xFE8F, 'RT': 0xFE1F, 'RTI': 0xFE0F, 'BRK': 0xFFFF,
-                  'EI': 0xED08, 'DI': 0xEBF7, 'SC': 0xED80, 'RC': 0xEB7F,
-                  'CPLC': 0xFECF, 'INC': 0xFE2F, 'DEC': 0xFE3F}
-        if mn in simple and n == 0:
-            return [simple[mn]]
+        if mn in _SIMPLE_INSNS and n == 0:
+            return [_SIMPLE_INSNS[mn]]
         if mn in ('INC', 'DEC') and ops == ['[EA]']:
-            return [simple[mn]]
+            return [_SIMPLE_INSNS[mn]]
 
         # --- PUSH / POP ---
         if mn in ('PUSH', 'POP') and n >= 1:
@@ -191,22 +206,22 @@ class Assembler:
             return [0xF000 | (((tgt >> 16) & 0xF) << 8) | (0 if mn == 'B' else 1), tgt & 0xFFFF]
         if mn == 'JMP' and n == 1:
             return self.encode('B', ops, pc, final, site)
-        m = _RE_BC.fullmatch(mn)
-        if m and n == 1:
+        bc = _BC_MAP.get(mn)
+        if bc is not None and n == 1:
             tgt = self.ev(ops[0], final)
             r = (tgt - (pc + 2)) >> 1 if final else 0
             if final and ((tgt - (pc + 2)) & 1 or not -128 <= r <= 127):
                 raise AsmError('branch out of range (%d words) at %04X' % (r, pc))
-            return [0xC000 | (COND[m.group(1)] << 8) | (r & 0xFF)]
-        m = _RE_JC.fullmatch(mn)
-        if m and n == 1:
+            return [0xC000 | (bc << 8) | (r & 0xFF)]
+        jc = _JC_MAP.get(mn)
+        if jc is not None and n == 1:
             tgt = self.ev(ops[0], final)
             if site is not None and site in self._short_sites:
                 if final and not self._can_short(pc, tgt):
-                    raise AsmError('relaxed J%s out of range at %04X -> %04X' % (m.group(1), pc, tgt))
+                    raise AsmError('relaxed %s out of range at %04X -> %04X' % (mn, pc, tgt))
                 r = ((tgt - (pc + 2)) >> 1) if final else 0
-                return [0xC000 | (COND[m.group(1)] << 8) | (r & 0xFF)]
-            inv = COND[m.group(1)] ^ 1
+                return [0xC000 | (jc << 8) | (r & 0xFF)]
+            inv = jc ^ 1
             # skip the following 2-word B instruction: offset = +2 words
             return [0xC000 | (inv << 8) | 2, 0xF000 | (((tgt >> 16) & 0xF) << 8), tgt & 0xFFFF]
 
@@ -354,20 +369,24 @@ class Assembler:
                 labels.append(m.group(1))
                 line = m.group(2)
             if not line:
-                parsed.append((idx, labels, 'LABEL', '', '', (), ''))
+                parsed.append((idx, labels, 'LABEL', '', '', (), '', False))
                 continue
             m = _RE_EQU.match(line)
             if m:
-                parsed.append((idx, labels, 'EQU', m.group(1), m.group(2), (), line))
+                parsed.append((idx, labels, 'EQU', m.group(1), m.group(2), (), line, False))
                 continue
             head, _, rest = line.partition(' ')
             head_u = head.upper()
             rest = rest.strip()
             if head_u in ('ORG', 'DW', 'DB'):
-                parsed.append((idx, labels, head_u, head_u, rest, (), line))
+                parts = rest.split(',') if head_u in ('DW', 'DB') else ()
+                parsed.append((idx, labels, head_u, head_u, rest, parts, line, False))
             else:
                 ops = [o.strip() for o in _RE_SPLIT_OP.split(rest)] if rest else []
-                parsed.append((idx, labels, 'INSN', head_u, rest, ops, line))
+                is_rc = (self.relax and len(ops) == 1 and
+                         ((head_u in ('B', 'JMP', 'GJMP') and _ereg(ops[0]) is None) or
+                          head_u in _JC_MAP or head_u in _GB_MAP))
+                parsed.append((idx, labels, 'INSN', head_u, rest, ops, line, is_rc))
 
         self.syms = {}
         self._short_sites = set()
@@ -377,7 +396,7 @@ class Assembler:
             pc = base
             image = {}
             branch_pcs = []
-            for idx, labels, kind, head_u, rest, ops, line in parsed:
+            for idx, labels, kind, head_u, rest, ops, line, is_relax_cand in parsed:
                 for lb in labels:
                     self.syms[lb] = pc
                 if kind == 'LABEL':
@@ -394,36 +413,32 @@ class Assembler:
                     if not final and idx in fixed_bytes:
                         pc += fixed_bytes[idx]
                         continue
-                    parts = rest.split(',')
                     if final:
-                        for t in parts:
+                        for t in ops:
                             v = self.ev(t, True) & 0xFFFF
                             image[pc] = v & 0xFF
                             image[pc + 1] = v >> 8
                             pc += 2
                     else:
-                        fixed_bytes[idx] = len(parts) * 2
-                        pc += len(parts) * 2
+                        nbytes = len(ops) * 2
+                        fixed_bytes[idx] = nbytes
+                        pc += nbytes
                     continue
                 if kind == 'DB':
                     if not final and idx in fixed_bytes:
                         pc += fixed_bytes[idx]
                         continue
-                    parts = rest.split(',')
                     if final:
-                        for t in parts:
+                        for t in ops:
                             image[pc] = self.ev(t, True) & 0xFF
                             pc += 1
                     else:
-                        fixed_bytes[idx] = len(parts)
-                        pc += len(parts)
+                        nbytes = len(ops)
+                        fixed_bytes[idx] = nbytes
+                        pc += nbytes
                     continue
                 if pc & 1:
                     raise AsmError('instruction at odd address %04X: %s' % (pc, line))
-                is_relax_cand = (self.relax and len(ops) == 1 and
-                                 ((head_u in ('B', 'JMP', 'GJMP') and _ereg(ops[0]) is None) or
-                                  _RE_JC.fullmatch(head_u) is not None or
-                                  _RE_GB.fullmatch(head_u) is not None))
                 if not final and not is_relax_cand and idx in fixed_bytes:
                     pc += fixed_bytes[idx]
                     continue

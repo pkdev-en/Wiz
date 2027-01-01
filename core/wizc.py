@@ -2511,7 +2511,7 @@ class Compiler:
         prog = self.rewrite_draw(prog)
         self.user_defs = {x[1] for x in prog if x[0] == 'def'}
         prog = self.rewrite_print(prog, {x[1] for x in prog if x[0] in ('rom', 'arr')})
-        prog = self.add_prelude(prog, consts, use_cache=not parser.overridden)
+        prog = self.add_prelude(prog, consts, use_cache=not (parser.overridden & parser.builtin))
         self.uses_heap = any(x[0] == 'def' and x[1] in (
             'alloc', 'free', 'f_save', 'f_load', 'f_exists', 'f_remove') for x in prog)
         top = []
