@@ -11,7 +11,7 @@ from libcompiler import (
 		process_program
 		)
 #get_rom('rom.bin')
-get_rom('rom.bin')
+get_rom('rom.bin', optional=True)
 get_disassembly('disas.txt')
 get_commands('gadgets')
 read_rename_list('labels')
@@ -68,16 +68,15 @@ def get_binary(filename):
 	file.close()
 	return result
 
-from get_char_table import f as get_symbol
-symbols = [
-		''.join(map(FONT.__getitem__,get_symbol(x)[1]))
-			for x in range(0xf0)] + \
-	['@']*0x10 # TODO wrong
-
-
-
-
-set_symbolrepr(symbols[:])
+def _load_symbols():
+	if libcompiler.rom is None:
+		raise FileNotFoundError('rom.bin is required for -f key or gadget optimization')
+	from get_char_table import f as get_symbol
+	symbols = [
+			''.join(map(FONT.__getitem__,get_symbol(x)[1]))
+				for x in range(0xf0)] + \
+		['@']*0x10 # TODO wrong
+	set_symbolrepr(symbols[:])
 
 import argparse
 
@@ -97,16 +96,23 @@ parser.add_argument('-p', '--preview-count', default=0,
 		type=lambda x:int(x,0), help='Number of lines to preview (optimize gadget mode)')
 args = parser.parse_args()
 
+if args.format == 'key' or args.gadget_bin is not None or args.gadget_nword > 0 or args.gadget_adr is not None:
+	_load_symbols()
+
 if args.gadget_bin!=None:
 	assert args.gadget_bin
 	print_addresses(optimize_gadget(bytes.fromhex(args.gadget_bin)), args.preview_count)
 
 elif args.gadget_nword>0:
+	if libcompiler.rom is None:
+		raise FileNotFoundError('rom.bin is required for -gn gadget optimization')
 	print_addresses(
 		optimize_gadget(libcompiler.rom[args.gadget_adr:args.gadget_adr+args.gadget_nword*2]),
 		args.preview_count)
 
 elif args.gadget_adr!=None:
+	if libcompiler.rom is None:
+		raise FileNotFoundError('rom.bin is required for -g gadget optimization')
 	print_addresses(
 		find_equivalent_addresses(libcompiler.rom,{args.gadget_adr}),
 		args.preview_count)

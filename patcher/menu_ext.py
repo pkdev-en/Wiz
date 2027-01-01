@@ -242,18 +242,26 @@ def install_apps(r, apps, frame_path, app_modes):
     frame_text = open(frame_path, encoding='utf8').read()
 
     # runtime dùng chung cho mọi app .wz: đặt trước, heap bắt đầu sau biến của app tốn RAM nhất
+    src_cache = {a: open(a, encoding='utf8', errors='strict' if a.lower().endswith('.wz') else 'replace').read() for a in apps}
     shared = None
     first = p.BASE
     wz = [a for a in apps if a.lower().endswith('.wz')]
     if wz:
         import re
         from asmapp import build_shared_runtime
+        from targets import get_target, select_sections
+        from wizc import compile_to_asm
+        import wizimport
+        from build import WizError as _WizErr
+        tg = get_target('cwapp')
         lo, hi = 0, 0xE000
         try:
             for a in wz:
-                full = build_frame_app(open(a, encoding='utf8').read(), frame_text, a)[1]
-                lo = max(lo, int(re.search(r'__HEAP_LO EQU (0x\w+)', full).group(1), 16))
-                hi = min(hi, int(re.search(r'__HEAP_HI EQU (0x\w+)', full).group(1), 16))
+                # Chỉ cần compile_to_asm để đo __HEAP_LO/__HEAP_HI, không cần assemble cả ảnh thừa
+                src = wizimport.expand_imports(select_sections(src_cache[a], tg), tg, a, _WizErr)
+                body, _ = compile_to_asm(src, tg)
+                lo = max(lo, int(re.search(r'__HEAP_LO EQU (0x\w+)', body).group(1), 16))
+                hi = min(hi, int(re.search(r'__HEAP_HI EQU (0x\w+)', body).group(1), 16))
             rt, shared = build_shared_runtime(first, lo, hi)
         except (WizError, AsmError) as ex:
             sys.exit('error: %s' % ex)
@@ -265,27 +273,38 @@ def install_apps(r, apps, frame_path, app_modes):
 
     def one(path, base, mode, n1, n3):
         if path.lower().endswith('.wz'):
-            return build_frame_app(open(path, encoding='utf8').read(), frame_text, path, base, mode, n1, n3, shared)
-        return build_game_app(open(path, encoding='utf8', errors='replace').read(), frame_text, base, mode, n1, n3)
+            return build_frame_app(src_cache[path], frame_text, path, base, mode, n1, n3, shared)
+        return build_game_app(src_cache[path], frame_text, base, mode, n1, n3)
 
     n = len(apps)
     modes = [0xE0 + k for k in range(n)]
     bases = [first]
+    syms = [None] * n
+    imgs = [None] * n
     try:
-        for k in range(n):                      # lượt 1: đo kích thước (địa chỉ nối chưa cần đúng)
-            img = one(apps[k], bases[k], modes[k], 0x25E22 if k < n - 1 else None, 0x2E238 if k < n - 1 else None)[0]
-            end = len(bytes(img).rstrip(b'\xff')) if False else None
-            sz = max(i for i in range(len(img)) if img[i] != 0xFF) + 1 - bases[k]
-            bases.append((bases[k] + sz + 15) & ~15)
-        syms = [None] * n
-        imgs = [None] * n
-        nxt1 = nxt3 = None
-        for k in range(n - 1, -1, -1):          # lượt 2: dựng ngược để biết địa chỉ ảnh kế tiếp
-            img, full, variables, sy = one(apps[k], bases[k], modes[k], nxt1, nxt3)
-            imgs[k], syms[k] = img, sy
-            nxt1, nxt3 = sy['_TRAMP'], sy['_TRAMP3']
-            print('  app %d: %s  mode %02X  ở %05X..%05X  (biến Wiz tới %s)' % (k + 1, os.path.basename(apps[k]), modes[k], bases[k],
-                  bases[k] + len(bytes(img[bases[k]:]).rstrip(b'\xff')), hex(max(variables.values())) if variables else '-'))
+        if n == 1:
+            # Một app duy nhất: không có ảnh kế tiếp, dựng đúng MỘT lần!
+            img, full, variables, sy = one(apps[0], bases[0], modes[0], None, None)
+            imgs[0], syms[0] = img, sy
+            print('  app 1: %s  mode %02X  ở %05X..%05X  (biến Wiz tới %s)' % (os.path.basename(apps[0]), modes[0], bases[0],
+                  bases[0] + len(bytes(img[bases[0]:]).rstrip(b'\xff')), hex(max(variables.values())) if variables else '-'))
+        else:
+            for k in range(n):                      # lượt 1: đo kích thước (địa chỉ nối chưa cần đúng)
+                res = one(apps[k], bases[k], modes[k], 0x25E22 if k < n - 1 else None, 0x2E238 if k < n - 1 else None)
+                img = res[0]
+                sz = max(i for i in range(len(img)) if img[i] != 0xFF) + 1 - bases[k]
+                bases.append((bases[k] + sz + 15) & ~15)
+                if k == n - 1:
+                    imgs[k], syms[k], variables = img, res[3], res[2]
+            nxt1, nxt3 = syms[n - 1]['_TRAMP'], syms[n - 1]['_TRAMP3']
+            print('  app %d: %s  mode %02X  ở %05X..%05X  (biến Wiz tới %s)' % (n, os.path.basename(apps[n - 1]), modes[n - 1], bases[n - 1],
+                  bases[n - 1] + len(bytes(imgs[n - 1][bases[n - 1]:]).rstrip(b'\xff')), hex(max(variables.values())) if variables else '-'))
+            for k in range(n - 2, -1, -1):          # lượt 2: dựng ngược để biết địa chỉ ảnh kế tiếp
+                img, full, variables, sy = one(apps[k], bases[k], modes[k], nxt1, nxt3)
+                imgs[k], syms[k] = img, sy
+                nxt1, nxt3 = sy['_TRAMP'], sy['_TRAMP3']
+                print('  app %d: %s  mode %02X  ở %05X..%05X  (biến Wiz tới %s)' % (k + 1, os.path.basename(apps[k]), modes[k], bases[k],
+                      bases[k] + len(bytes(img[bases[k]:]).rstrip(b'\xff')), hex(max(variables.values())) if variables else '-'))
     except (WizError, AsmError) as ex:
         sys.exit('error: %s' % ex)
     for k in range(n):

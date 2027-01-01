@@ -1,2 +1,10 @@
 __pycache__/
 *.bin
+rop/native/*.dll
+rop/native/*.dll.a
+rop/native/*.so
+rop/native/*.dylib
+rop/native/*.a
+rop/native/*.lib
+rop/native/*.exp
+rop/native/*.pdb
