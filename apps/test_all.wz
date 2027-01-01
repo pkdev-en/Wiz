@@ -236,13 +236,14 @@ def draw_p3():
     print(2, 16, "TICKS: ", ticks())
     print(2, 26, "KEY  : ", key())
     print(2, 36, "PG   : ", pg + 1, "/", NUM_PAGES)
-    for cwapp:
-        asm "NOP"
-        text(2, 48, "MODE : CWAPP 580")
-    for cw:
-        text(2, 48, "MODE : CW 906")
-    for cwii:
-        text(2, 48, "MODE : CWII 909")
+for cwapp
+    asm "NOP"
+    text(2, 48, "MODE : CWAPP 580")
+for cw
+    text(2, 48, "MODE : CW 906")
+for cwii
+    text(2, 48, "MODE : CWII 909")
+----
 
 def draw_cur():
     clear()

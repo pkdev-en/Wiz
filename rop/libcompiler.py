@@ -1,14 +1,26 @@
 #modified by hieuxyz(comment,supported by casio2k9) last modified at 12:09 AM 11-22-2024(GMT+7)
-from colorama import init, Fore, Back, Style
+try:
+    from colorama import init, Fore, Style
+    init()
+except ImportError:
+    class _NoColor:
+        GREEN = ''
+        RESET_ALL = ''
+    Fore = _NoColor()
+    Style = _NoColor()
+import os
 import re
 import sys
 from text import char_to_hex  # Import char_to_hex từ file text.py
 from functools import lru_cache
 
-init()
-
 # max_call_adr = 0x1ffff
 max_call_adr = 0xfffff
+optimize_npress = True
+_command_addrs = {}
+_unresolved_labels = {}
+_has_disasm = False
+_has_rom = False
 
 def set_font(font_):
     global font, font_assoc
@@ -69,17 +81,35 @@ def get_npress_adr(adrs):
 def optimize_adr_for_npress(adr):
     '''
     For a 'POP PC' command, the lowest significant bit in the address
-    does not matter. This function use that fact to minimize number
-    of key strokes used to enter the hackstring.
+    does not matter. This function uses that fact to minimize number
+    of key strokes used to enter the hackstring (only when optimize_npress is enabled).
     '''
+    if not optimize_npress or npress is None:
+        return adr
     return min((adr, adr ^ 1), key=get_npress_adr)
 
 def optimize_sum_for_npress(total):
     ''' Return (a, b) such that a + b == total. '''
-    return ['0x' + hex(x)[2:].zfill(4) for x in min(
-        ((x, (total - x) % 0x10000) for x in range(0x0101, 0x10000)),
-        key=get_npress_adr
-    )]
+    good = [b for b in range(1, 256) if npress[b] < 100]
+    best = None
+    best_cost = None
+    for hi in good:
+        base = hi << 8
+        for lo in good:
+            x = base | lo
+            y = (total - x) & 0xFFFF
+            if npress[y & 0xFF] >= 100 or npress[y >> 8] >= 100:
+                continue
+            c = npress[lo] + npress[hi] + npress[y & 0xFF] + npress[y >> 8]
+            if best_cost is None or c < best_cost:
+                best_cost = c
+                best = (x, y)
+    if best is None:
+        best = min(
+            ((x, (total - x) % 0x10000) for x in range(0x0101, 0x10000)),
+            key=get_npress_adr
+        )
+    return ['0x' + hex(x)[2:].zfill(4) for x in best]
 
 def note(st):
     ''' Print st to stderr. Used for additional information (note, warning) '''
@@ -88,19 +118,60 @@ def note(st):
 def to_lowercase(s):
     return s.lower()
 
+_CANON_RE = re.compile(r' *([^a-zA-Z0-9_]) *')
+
+def _split_outside_quotes(line, sep):
+    parts, buf, inq = [], [], False
+    for ch in line:
+        if ch == '"':
+            inq = not inq
+            buf.append(ch)
+        elif ch == sep and not inq:
+            parts.append(''.join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append(''.join(buf))
+    return parts
+
 def canonicalize(st):
-    ''' Make (st) canonical. '''
-    #st = st.lower()
+    ''' Make (st) canonical without mangling quoted string literals. '''
     st = st.strip()
-    # remove spaces around non alphanumeric
-    st = re.sub(r' *([^a-z0-9]) *', r'\1', st)
-    return st
+    if '"' not in st:
+        return _CANON_RE.sub(r'\1', st)
+    out, inq, i = [], False, 0
+    while i < len(st):
+        ch = st[i]
+        if ch == '"':
+            if inq:
+                out.append(ch)
+                inq = False
+                i += 1
+            else:
+                out.append(ch)
+                inq = True
+                i += 1
+        elif inq:
+            out.append(ch)
+            i += 1
+        else:
+            j = st.find('"', i)
+            seg = st[i:] if j < 0 else st[i:j]
+            out.append(_CANON_RE.sub(r'\1', seg))
+            i = len(st) if j < 0 else j
+    return ''.join(out).strip()
 
 def del_inline_comment(line):
-    return (line + '#')[:line.find('#')].rstrip()
+    inq = False
+    for i, ch in enumerate(line):
+        if ch == '"':
+            inq = not inq
+        elif ch == '#' and not inq:
+            return line[:i].rstrip()
+    return line.rstrip()
 
 def add_command(command_dict, address, command, tags, debug_info=''):
-    ''' Add a command to command_dict. '''
+    ''' Add a command to command_dict in O(1). '''
     assert command, f'Empty command {debug_info}'
     assert type(command_dict) is dict
 
@@ -112,19 +183,30 @@ def add_command(command_dict, address, command, tags, debug_info=''):
     assert ';' not in command, \
         f'Command contains ";" {debug_info}'
 
-    # this is inefficient
-    for prev_command, (prev_adr, prev_tags) in command_dict.items():
-        if prev_command == command or prev_adr == address:
-            assert False, f'Command appears twice - ' \
-                f'first: {prev_command} -> {prev_adr:05X} {prev_tags}, ' \
-                f'second: {command} -> {address:05X} {tags} - ' \
-                f'{debug_info}'
+    if command in command_dict:
+        prev_adr, prev_tags = command_dict[command]
+        assert False, f'Command appears twice - ' \
+            f'first: {command} -> {prev_adr:05X} {prev_tags}, ' \
+            f'second: {command} -> {address:05X} {tags} - ' \
+            f'{debug_info}'
+    addr_map = _command_addrs if command_dict is commands else None
+    if addr_map is not None and address in addr_map:
+        prev_command, prev_adr, prev_tags = addr_map[address]
+        assert False, f'Command appears twice - ' \
+            f'first: {prev_command} -> {prev_adr:05X} {prev_tags}, ' \
+            f'second: {command} -> {address:05X} {tags} - ' \
+            f'{debug_info}'
 
     command_dict[command] = (address, tuple(tags))
+    if addr_map is not None:
+        addr_map[address] = (command, address, tuple(tags))
 
 # A dict of {name: (address, tags)} to append result to.
 commands = {}
 datalabels = {}
+disasm = []
+npress = None
+symbolrepr = None
 
 def get_commands(filename):
     ''' Read a list of gadget names.
@@ -184,7 +266,11 @@ def get_disassembly(filename):
 
         mov r2, 1                      ; 0A0A2 | 0201
     '''
-    global disasm
+    global disasm, _has_disasm
+    if not os.path.isfile(filename):
+        disasm = []
+        _has_disasm = False
+        return False
     with open(filename, 'r', encoding='u8') as f:
         data = f.read().splitlines()
 
@@ -194,9 +280,11 @@ def get_disassembly(filename):
         match = line_regex.match(line)  # match prefix
         if match:
             addr = int(match[2], 16)
-            while addr >= len(disasm):
-                disasm.append('')
+            if addr >= len(disasm):
+                disasm.extend([''] * (addr - len(disasm) + 1))
             disasm[addr] = match[1]
+    _has_disasm = True
+    return True
 
 def read_rename_list(filename):
     '''Try to parse a rename list.
@@ -254,6 +342,9 @@ def read_rename_list(filename):
                         addr = last_global_label + int(match[1], 16)
 
         if addr is not None:
+            if not _has_disasm:
+                _unresolved_labels[real] = (addr, filename, line_index0 + 1)
+                continue
             assert addr < len(disasm), f'{addr:05X}'
             if disasm[addr].startswith('push lr'):
                 tags = 'del lr',
@@ -261,9 +352,9 @@ def read_rename_list(filename):
             else:
                 tags = 'rt',
                 a1 = addr + 2
-                while not any(disasm[a1].startswith(x) for x in ('push lr', 'pop pc', 'rt')):
+                while a1 < len(disasm) and not any(disasm[a1].startswith(x) for x in ('push lr', 'pop pc', 'rt')):
                     a1 += 2
-                if not disasm[a1].startswith('rt'):
+                if a1 >= len(disasm) or not disasm[a1].startswith('rt'):
                     tags = tags + ('del lr',)
 
             if real in commands:
@@ -297,6 +388,28 @@ in_comment  = False
 # Dictionary to store string variables and their hex values
 string_vars = {}
         
+hx = None
+
+def _is_kw(line, kw):
+    if not line.startswith(kw):
+        return False
+    return len(line) == len(kw) or not (line[len(kw)].isalnum() or line[len(kw)] == '_')
+
+def reset_state():
+    global result, labels, adr_of_cmds, adr_arith_cmds, pr_length_cmds, endaddr, end, addr, home, hx, in_comment, string_vars
+    result = []
+    labels = {}
+    adr_of_cmds = []
+    adr_arith_cmds = []
+    pr_length_cmds = []
+    endaddr = ""
+    end = []
+    addr = 1
+    home = None
+    hx = None
+    in_comment = False
+    string_vars = {}
+
 def process(line):
     # the processing result will affect those variables
     global result, labels, adr_of_cmds, adr_arith_cmds, pr_length_cmds, home, string_vars, in_comment, endaddr, end
@@ -318,39 +431,38 @@ def process(line):
     if in_comment:
         return
 
-    elif ';' in line:
+    elif ';' in line and ('"' not in line or len(_split_outside_quotes(line, ';')) > 1):
         ''' Compound statement. Syntax:
         `<statement1> ; <statement2> ; ...`
         '''
-        for command in line.split(';'):
-            process(to_lowercase(command)),
+        for command in _split_outside_quotes(line, ';'):
+            cmd = command.strip()
+            process(cmd if cmd.lower().startswith('str') and (len(cmd) == 3 or not (cmd[3].isalnum() or cmd[3] == '_')) else to_lowercase(cmd))
 
     elif line.strip() and line.strip()[-1] == ':':
         ''' Syntax: `<label>:`
         Special: If the label is 'home', it specifies the point to
         start program execution. By default it's at the begin.
         '''
-        label = to_lowercase(line[:-1])
+        label = to_lowercase(line[:-1]).strip()
         assert label not in labels, f'Duplicated label: {label}'
         labels[label] = len(result)
 
     elif line.startswith('0x'):
         if '+' in line:
-            ''' Syntax: `0x<hexadecimal digits>+<dec>` '''
-            hex_part, dec_part = line.split('+')
-            initial_value = int(hex_part, 16) 
-            increment = int(dec_part)
-            result_value = initial_value + increment
+            ''' Syntax: `0x<hexadecimal digits>+<dec_or_hex>` '''
+            hex_part, dec_part = line.split('+', 1)
+            initial_value = int(hex_part, 16)
+            result_value = initial_value + int(dec_part, 0)
             n_byte = len(hex_part) // 2 - 1
             for _ in range(n_byte):
                 result.append(result_value & 0xFF)
                 result_value >>= 8
         elif '-' in line:
-            ''' Syntax: `0x<hexadecimal digits>-<dec>` '''
-            hex_part, dec_part = line.split('-')
+            ''' Syntax: `0x<hexadecimal digits>-<dec_or_hex>` '''
+            hex_part, dec_part = line.split('-', 1)
             initial_value = int(hex_part, 16)
-            decrement = int(dec_part)
-            result_value = initial_value - decrement
+            result_value = initial_value - int(dec_part, 0)
             n_byte = len(hex_part) // 2 - 1
             for _ in range(n_byte):
                 result.append(result_value & 0xFF)
@@ -363,19 +475,25 @@ def process(line):
             for _ in range(n_byte):
                 result.append(data & 0xFF)
                 data >>= 8
-    elif line.startswith('hex') and 'hex_' not in line:
+    elif _is_kw(line, 'hex'):
         data = line[3:].strip()
         assert len(data.replace(" ", "")) % 2 == 0, f'Invalid data length'
         data_bytes = bytes.fromhex(data)
         result.extend(data_bytes)
 
-    elif line.startswith('call'):
+    elif _is_kw(line, 'call'):
         ''' Syntax: `call <address>` or `call <built-in>`. '''
+        target = line[4:].strip()
         try:
-            adr = int(line[4:], 16)
+            adr = int(target, 16)
         except ValueError:
-            #adr, tags = commands[to_lowercase(line[4:].strip())]
-            adr, tags = commands[line[4:].strip()]
+            if target not in commands and target in _unresolved_labels:
+                orig_adr, fname, lno = _unresolved_labels[target]
+                raise ValueError(
+                    f'Firmware label {target!r} ({orig_adr:05X}, {fname}:{lno}) requires disas.txt '
+                    f'to determine push lr / rt entry offset'
+                )
+            adr, tags = commands[target]
             for tag in tags:
                 if tag.startswith('warning'):
                     note(tag + '\n')
@@ -384,13 +502,13 @@ def process(line):
         adr = optimize_adr_for_npress(adr)
         process(f'0x{adr + 0x30300000:0{8}x}')
 
-    elif line.startswith('goto'):
+    elif _is_kw(line, 'goto'):
         ''' Syntax: `goto <label>` '''
         label = to_lowercase(line[4:])
         process(f'er6 = adr_of [-2] {label}')
         process('call sp=er6,pop er8')
 
-    elif line.startswith('adr_of'):
+    elif _is_kw(line, 'adr_of'):
         ''' Syntax: `adr_of [offset] <label>` | `adr_of <label>` '''
         line = to_lowercase(line[6:].strip())
         if line[0] == '[':
@@ -428,6 +546,13 @@ def process(line):
         line = to_lowercase(line)
         process('call ' + line)
 
+    elif line in _unresolved_labels:
+        orig_adr, fname, lno = _unresolved_labels[line]
+        raise ValueError(
+            f'Firmware label {line!r} ({orig_adr:05X}, {fname}:{lno}) requires disas.txt '
+            f'to determine push lr / rt entry offset'
+        )
+
     elif '=' in line:
         ''' Syntax:
         `register = <value> [, adr_of <label> [, ...]]`
@@ -454,7 +579,7 @@ def process(line):
             for command in x:
                 process(command)
 
-    elif line.startswith('org'):
+    elif _is_kw(line, 'org'):
         ''' Syntax: `org <expr>`
 
         Specify the address of this location after mapping.
@@ -524,7 +649,6 @@ pr_length
 """
         huh = heh.splitlines()
         for i in huh:
-            print(i)
             process(i)
     elif line.startswith('backup880'):
         heh = f"""backup:
@@ -601,18 +725,17 @@ pr_length
         adr_arith_cmds.append((len(result), left_offset, left_label, right_offset, right_label))
         result.append(0)  # Placeholder for the result
 
-    elif line.startswith('pr_length'):
+    elif _is_kw(line, 'pr_length'):
         ''' Syntax: `pr_length`
         Defers the calculation of the program length until the end of processing.
         '''
         pr_length_cmds.append(len(result))
         result.extend((0, 0))  # Placeholder for the length
-    elif line.startswith('remaining_length'):
-        endaddr = len(result)
+    elif _is_kw(line, 'remaining_length'):
         end.append(len(result))
         result.extend((0, 0))
 
-    elif line.startswith('str'):
+    elif _is_kw(line, 'str'):
         ''' Syntax:
         - str <var> "<string>" :        store the hex value of the string into the variable <var> -> Define and store string in variable
         - str <var>           :        Use(get value) of <var> [requires declaring string of var before calling] -> Use previously defined string variable
@@ -624,7 +747,7 @@ pr_length
 
         def string_to_bytes(text):
             byte_list = []
-            print("In văn bản nè :D :", text.replace('~', ' '))
+            note(f"In văn bản nè :D : {text.replace('~', ' ')}\n")
             #print("Processing string:", text)   # Debug print
             for c in text:
                 try:
@@ -684,17 +807,19 @@ def finish_processing():
         pr_length = len(result)
         result[pos] = pr_length & 0xFF
         result[pos + 1] = (pr_length >> 8) & 0xFF
-    addr = hx + len(result)
+    addr = (hx if hx is not None else 0) + len(result)
     for pos in end:
-        remaining = len(result) - endaddr
+        remaining = len(result) - pos
         result[pos] = remaining & 0xFF
-        result[pos +1] = (remaining >> 8) & 0xFF
+        result[pos + 1] = (remaining >> 8) & 0xFF
 def process_program(args, program, overflow_initial_sp):
     '''
     Take a program (list of command lines) and print the compiled program
     to the console.
     '''
-    global result, labels, adr_of_cmds, adr_arith_cmds, pr_length_cmds, home, addr
+    global result, labels, adr_of_cmds, adr_arith_cmds, pr_length_cmds, home, addr, optimize_npress
+    reset_state()
+    optimize_npress = (args.format == 'key')
 
     # Read the entire program
     modified_program = []
@@ -702,7 +827,7 @@ def process_program(args, program, overflow_initial_sp):
 
     for input_line in program:
         line = canonicalize(del_inline_comment(input_line))
-        if line.startswith('setup_loop'):
+        if _is_kw(line, 'setup_loop'):
             setup_loop_detected = True
             parts = line.split(',')
             if len(parts) == 2:  # Chính xác 2 phần
@@ -763,6 +888,9 @@ set_sp:
         except:
             note_(f'Trong lúc tao đang chạy dòng \n{line}\n')
             raise
+        finally:
+            # restore warnings even if process() raises
+            note = note_
 
         # labels have undetermined value and they are temporarily represented
         # by zeroes in result list
@@ -770,8 +898,6 @@ set_sp:
                 any(x != 0 and get_npress(x) > 100 for x in result[old_len_result:]):
             note('Line generates many keypresses\n')
 
-        # restore warnings
-        note = note_
         if note_log:
             note(f'Trong lúc tao đang chạy dòng\n{line}\n')
             note(note_log)
@@ -828,6 +954,7 @@ set_sp:
 
     # home is picked now, now substitute in the result
     assert home is not None
+    addr = home + len(result)
     for source_adr, home_offset in adr_of_cmds:
         target_adr = home + home_offset
         assert result[source_adr] == 0
@@ -850,7 +977,11 @@ set_sp:
     if args.target == 'overflow' and args.format == 'hex':
         print(''.join(f'{byte:0{2}x}' for byte in hackstring))
     elif args.target == 'none' and args.format == 'hex':
-        print(Fore.GREEN + f'\t\t\t\t===\t0x%04x -> {hex(addr)}\t===\n{Style.RESET_ALL}' % home, *map('%02x'.__mod__, result))
+        hex_out = ' '.join(f'{byte:02x}' for byte in result)
+        if sys.stdout.isatty():
+            print(Fore.GREEN + f'\t\t\t\t===\t0x{home:04x} -> {hex(addr)}\t===\n{Style.RESET_ALL}', hex_out)
+        else:
+            print(f'0x{home:04x} -> {hex(addr)}\n{hex_out}')
     elif args.target == 'none' and args.format == 'key':
         print(f'{home:#06x}:', ' '.join(
             byte_to_key(byte) for byte in result
@@ -869,14 +1000,22 @@ set_sp:
 
 rom = None
 
-def get_rom(x):
-    global rom
+def get_rom(x, optional=False):
+    global rom, _has_rom
 
     if isinstance(x, str):
+        if optional and not os.path.isfile(x):
+            rom = None
+            _has_rom = False
+            return False
         with open(x, 'rb') as f:
             rom = f.read()
+        _has_rom = True
+        return True
     elif isinstance(x, bytes):
         rom = x
+        _has_rom = True
+        return True
     else:
         raise TypeError
 
@@ -884,29 +1023,29 @@ def find_equivalent_addresses(rom: bytes, q: set):
     # handles BL / POP PC, BC AL, B
     from collections import defaultdict
     comefrom = defaultdict(list)  # adr -> list of comefrom addresses
+    n = len(rom)
 
-    for i in range(0, len(rom), 2):  # BC AL
+    for i in range(0, n - 1, 2):  # BC AL (within the same 64 KB code segment)
         if rom[i + 1] == 0xce:
             offset = rom[i]
             if offset >= 128:
                 offset -= 256
-            comefrom[i >> 16 | ((i + (offset + 1) * 2) & 0xffff)].append(i)
+            comefrom[(i & 0xF0000) | ((i + (offset + 1) * 2) & 0xffff)].append(i)
 
-    for i in range(0, len(rom) - 2, 2):  # B
-        if (
-                rom[i] == 0x00 and
-                (rom[i + 1] & 0xf0) == 0xf0):
+    for i in range(0, n - 3, 2):  # B abs20
+        if rom[i] == 0x00 and (rom[i + 1] & 0xf0) == 0xf0:
             comefrom[(rom[i + 1] & 0x0f) << 16 | rom[i + 3] << 8 | rom[i + 2]].append(i)
 
-    for i in range(0, len(rom) - 4, 2):  # BL / POP PC
+    for i in range(0, n - 5, 2):  # BL abs20 ; POP PC (0xF28E -> bytes 8E F2)
         if (
                 rom[i] == 0x01 and
                 (rom[i + 1] & 0xf0) == 0xf0 and
-                (rom[i + 4] & 0xf0) == 0x8e and
-                (rom[i + 5] & 0xf0) == 0xf2):
+                rom[i + 4] == 0x8e and
+                rom[i + 5] == 0xf2):
             comefrom[(rom[i + 1] & 0x0f) << 16 | rom[i + 3] << 8 | rom[i + 2]].append(i)
 
     ans = set()
+    q = set(q)
     while q:
         adr = q.pop()
         if adr in ans:
@@ -922,15 +1061,21 @@ def optimize_gadget_f(rom: bytes, gadget: bytes) -> set:
     assert len(gadget) % 2 == 0
     q = set()  # pending addresses
 
-    # find occurrences of gadget in rom
-    for i in range(0, len(rom) - len(gadget) + 1, 2):
-        if rom[i:i + len(gadget)] == gadget:
-            q.add(i)
+    # C-level substring search; only accept 2-byte aligned instruction boundaries
+    pos = rom.find(gadget, 0)
+    while pos != -1:
+        if (pos & 1) == 0:
+            q.add(pos)
+            pos = rom.find(gadget, pos + 2)
+        else:
+            pos = rom.find(gadget, pos + 1)
 
     return find_equivalent_addresses(rom, q)
 
 def optimize_gadget(gadget: bytes) -> set:
     global rom
+    if rom is None:
+        raise FileNotFoundError('rom.bin is required for gadget optimization (-g/-gb/-gn)')
     return optimize_gadget_f(rom, gadget)
 
 # helper function for printing gadget addresses
@@ -944,6 +1089,8 @@ def print_addresses(adrs, n_preview: int):
 
         i = adr & 0xffffe
         for _ in range(n_preview):
+            if i >= len(disasm):
+                break
             print(' ' * 4 + disasm[i])
             i += 2
             while i < len(disasm) and not disasm[i]:

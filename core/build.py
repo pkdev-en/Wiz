@@ -16,7 +16,13 @@ from targets import TARGETS, DEFAULT_TARGET, get_target, declared_targets, selec
 import wizimport
 
 
+_BOOT_CACHE = {}
+_RUNTIME_CACHE = {}
+
+
 def make_boot(target):
+    if target.name in _BOOT_CACHE:
+        return _BOOT_CACHE[target.name]
     t = open(os.path.join(HERE, target.template), encoding='utf8', errors='replace').read()
     t = t.replace('\r', '').replace('\t', ' ')
     keep = []
@@ -26,14 +32,20 @@ def make_boot(target):
         if re.match(r'^\s*b\s+_main\s*$', line, re.I):
             line = '    B __wiz_entry'
         keep.append(line)
-    return '\n'.join(keep) + '\n'
+    res = '\n'.join(keep) + '\n'
+    _BOOT_CACHE[target.name] = res
+    return res
 
 
 def runtime_for(target):
     """runtime.asm with the lines tagged for the other LCD type removed."""
+    if target.name in _RUNTIME_CACHE:
+        return _RUNTIME_CACHE[target.name]
     drop = ';@1p' if target.planes == 2 else ';@2p'
     out = ['_ROWS EQU %d' % target.rows]      # visible LCD rows: pixel() ignores y >= _ROWS
-    for line in open(os.path.join(HERE, 'runtime.asm')).read().split('\n'):
+    with open(os.path.join(HERE, 'runtime.asm'), encoding='utf8') as f:
+        text = f.read()
+    for line in text.split('\n'):
         if line.rstrip().endswith(drop):
             continue
         if line.rstrip().endswith(';@906') and target.name != 'cwapp':
@@ -51,10 +63,12 @@ def runtime_for(target):
                 continue
             line = line.replace('#32 ;@off', '#%d ;@off' % (32 * target.row_off))
         out.append(line)
-    return '\n'.join(out)
+    res = '\n'.join(out)
+    _RUNTIME_CACHE[target.name] = res
+    return res
 
 
-def build_source(src, target=None, path=None):
+def build_source(src, target=None, path=None, optimize=True):
     """path = the file the source came from, so `import` can find files next to it"""
     tg = get_target(target or DEFAULT_TARGET)
     try:
@@ -62,19 +76,20 @@ def build_source(src, target=None, path=None):
     except SectionError as e:
         raise WizError(str(e))
     src = wizimport.expand_imports(src, tg, path, WizError)
-    body, variables = compile_to_asm(src, tg)
+    body, variables = compile_to_asm(src, tg, optimize=optimize)
     full = make_boot(tg) + body + runtime_for(tg)
-    asm = Assembler(tg.core)
+    asm = Assembler(tg.core, relax=optimize)
     img = asm.assemble(full)
     rom = to_bin(img)
     return rom, full, variables, asm.syms
 
 
 def main():
-    ap = argparse.ArgumentParser(description='Wiz compiler', usage='build.py prog.wz [out.bin] [--target cwii|cw|all]')
+    ap = argparse.ArgumentParser(description='Wiz compiler', usage='build.py prog.wz [out.bin] [--target cwii|cw|all] [--no-opt]')
     ap.add_argument('prog')
     ap.add_argument('out', nargs='?')
     ap.add_argument('--target', default=None)
+    ap.add_argument('--no-opt', action='store_true', help='disable compiler/assembler optimizations')
     a = ap.parse_args()
     text = open(a.prog, encoding='utf8').read()
     try:
@@ -97,7 +112,7 @@ def main():
         tg = TARGETS[name]
         out = a.out if (a.out and len(targets) == 1) else (base + '.bin' if legacy_name else '%s.%s.bin' % (base, name))
         try:
-            rom, full, variables, syms = build_source(text, tg, a.prog)
+            rom, full, variables, syms = build_source(text, tg, a.prog, optimize=not a.no_opt)
         except (WizError, AsmError) as e:
             m = re.search(r'line (\d+)', str(e))
             where = wizimport.describe_line(int(m.group(1))) if m else None
@@ -113,7 +128,7 @@ def main():
         for note in LAST_NOTES:
             print('note [%s]:' % name, note)
         open(out, 'wb').write(rom)
-        open(os.path.splitext(out)[0] + '.asm', 'w').write(full)
+        open(os.path.splitext(out)[0] + '.asm', 'w', encoding='utf8').write(full)
         print('%s [%s %s, core %s]: %d bytes ROM, %d variables -> %s' % (a.prog, name, tg.chip, tg.core, len(rom), len(variables), out))
     if failed:
         sys.exit(2)
