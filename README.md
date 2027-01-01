@@ -52,6 +52,12 @@ python3 core/build.py hello.wz --target cwii
 python3 core/build.py hello.wz --target cw
 python3 core/build.py hello.wz --target cwapp
 ```
+## 🛠️ Custom ROM (fx-580VN X)
+
+```bash
+python3 custom_rom.py examples/mod_test.ini      # app, menu, SETUP, SHIFT+1 -> mod.bin
+python3 rop.py lc                                # ROP chain (rop/, hdcompiler, GPL-3.0)
+```
 
 ## 🎯 Supported Targets
 
@@ -105,12 +111,4 @@ python3 core/build.py hello.wz
 <sub>Work in progress — hardware compatibility and features may vary by target.</sub>
 
 </div>
-
-## 🛠️ Custom ROM (fx-580VN X)
-
-```bash
-python3 custom_rom.py examples/mod_test.ini      # app, menu, SETUP, SHIFT+1 -> mod.bin
-python3 rop.py lc                                # ROP chain (rop/, hdcompiler, GPL-3.0)
-```
-
 
