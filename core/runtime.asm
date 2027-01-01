@@ -20,18 +20,30 @@
 
 ; ER0 * ER2 -> ER0 (low 16 bits)
 __mul16:
+    MOV R6, R1
+    OR R6, R3
+    BNE __mul16_slow
+    MUL ER0, R2            ; 8x8 -> 16 hardware multiply
+    RT
+__mul16_slow:
+    CMP R1, #0
+    BNE __mul16_go
+    MOV ER4, ER0           ; swap so the smaller value drives the early-exit loop
+    MOV ER0, ER2
+    MOV ER2, ER4
+__mul16_go:
     MOV ER4, ER0
     MOV ER0, #0
-    MOV R6, #16
 __mul16_l:
     TB R2.0
     BEQ __mul16_s
     ADD ER0, ER4
 __mul16_s:
     ADD ER4, ER4
-    SRLC R2, #1
+    SRLC R2, #1            ; nX-U8 SRLC pulls bit 0 of R3 into bit 7 of R2
     SRL R3, #1
-    ADD R6, #-1
+    MOV R6, R2
+    OR R6, R3
     BNE __mul16_l
     RT
 
@@ -61,6 +73,12 @@ __div16_a:
     MOV ER2, ER4
     XOR R7, #1
 __div16_b:
+    CMP R3, #0
+    BNE __div16_loop
+    DIV ER0, R2            ; 16/8 hardware divide: quotient in ER0, remainder in R2
+    MOV R3, #0
+    BAL __div16_qchk
+__div16_loop:
     MOV ER4, #0
     MOV R6, #16
 __div16_l:
@@ -77,6 +95,7 @@ __div16_n:
     ADD R6, #-1
     BNE __div16_l
     MOV ER2, ER4
+__div16_qchk:
     TB R7.0
     BEQ __div16_q
     MOV ER4, #0
@@ -93,27 +112,55 @@ __div16_q:
 __div16_r:
     RT
 
-; ER0 << R2
+; ER0 << R2 (O(1) using nX-U8 multi-bit SLLC/SLL)
 __shl16:
+    CMP R3, #0
+    BNE __shl16_z
+    CMP R2, #16
+    BGE __shl16_z
+    CMP R2, #8
+    BLT __shl16_lo
+    MOV R1, R0
+    MOV R0, #0
+    ADD R2, #-8
+    BEQ __shl16_e
+__shl16_lo:
     CMP R2, #0
     BEQ __shl16_e
-__shl16_l:
-    ADD ER0, ER0
-    ADD R2, #-1
-    BNE __shl16_l
+    SLLC R1, R2
+    SLL R0, R2
 __shl16_e:
     RT
+__shl16_z:
+    MOV ER0, #0
+    RT
 
-; ER0 >> R2 (arithmetic)
+; ER0 >> R2 (arithmetic, O(1) using nX-U8 multi-bit SRLC/SRA)
 __sra16:
+    CMP R3, #0
+    BNE __sra16_hi
+    CMP R2, #16
+    BGE __sra16_hi
+    CMP R2, #8
+    BLT __sra16_lo
+    MOV R0, R1
+    EXTBW ER0
+    ADD R2, #-8
+    BEQ __sra16_e
+__sra16_lo:
     CMP R2, #0
     BEQ __sra16_e
-__sra16_l:
-    SRLC R0, #1
-    SRA R1, #1
-    ADD R2, #-1
-    BNE __sra16_l
+    SRLC R0, R2
+    SRA R1, R2
 __sra16_e:
+    RT
+__sra16_hi:
+    TB R1.7
+    BEQ __sra16_p
+    MOV ER0, #-1
+    RT
+__sra16_p:
+    MOV ER0, #0
     RT
 
 ; pixel(x=ER0, y=ER2, c=R4) : c=0 clears, nonzero sets. Off-screen coordinates are ignored.
@@ -140,14 +187,12 @@ __pixel:
     MOV R10, R0
     AND R10, #7
     SRL R8, R10
-    MOV R11, R8
-    XOR R11, #0FFH
     L R10, 0E800H     ;@noapp
     CMP R10, #0       ;@noapp
     BNE __pixel_b     ;@noapp
     ADD R7, #0F8H
-    MOV R12, #0
-__pixel_p:
+    MOV R12, #0 ;@2p
+__pixel_p: ;@2p
     ST R12, 0F037H ;@2p
     L R10, [ER6]
     CMP R9, #0
@@ -155,13 +200,14 @@ __pixel_p:
     OR R10, R8
     BAL __pixel_w
 __pixel_c:
+    MOV R11, R8
+    XOR R11, #0FFH
     AND R10, R11
 __pixel_w:
     ST R10, [ER6]
-    ADD R12, #4
+    ADD R12, #4 ;@2p
     CMP R12, #8 ;@2p
-    CMP R12, #4 ;@1p
-    BNE __pixel_p
+    BNE __pixel_p ;@2p
     RT
 __pixel_b:
     ADD R7, #0E0H
@@ -171,44 +217,47 @@ __pixel_b:
     OR R10, R8
     BAL __pixel_bw
 __pixel_bc:
-    AND R10, R11
+    XOR R8, #0FFH
+    AND R10, R8
 __pixel_bw:
     ST R10, [ER6]
 __pixel_x:
     RT
 
 ; clear the LCD (mode 0, both bitplanes) or the back buffer (mode 1)
+; 4x unrolled [EA+] word stores: 256 iterations instead of 1024.
 __clear:
     L R10, 0E800H     ;@noapp
     CMP R10, #0       ;@noapp
     BNE __clear_b     ;@noapp
-    MOV R12, #0
-__clear_p:
-    ST R12, 0F037H ;@2p
-    MOV R6, #0
-    MOV R7, #0F8H
-    MOV R8, #0
-    MOV R9, #4
+    MOV R12, #0 ;@2p
     MOV ER10, #0
+__clear_p: ;@2p
+    ST R12, 0F037H ;@2p
+    LEA 0F800H
+    MOV R8, #0
+    MOV R9, #1
 __clear_l:
-    ST ER10, [ER6]
-    ADD ER6, #2
+    ST ER10, [EA+]
+    ST ER10, [EA+]
+    ST ER10, [EA+]
+    ST ER10, [EA+]
     ADD ER8, #-1
     BNE __clear_l
-    ADD R12, #4
+    ADD R12, #4 ;@2p
     CMP R12, #8 ;@2p
-    CMP R12, #4 ;@1p
-    BNE __clear_p
+    BNE __clear_p ;@2p
     RT
 __clear_b:
-    MOV R6, #0
-    MOV R7, #0E0H
-    MOV R8, #0
-    MOV R9, #4
+    LEA 0E000H
     MOV ER10, #0
+    MOV R8, #0
+    MOV R9, #1
 __clear_bl:
-    ST ER10, [ER6]
-    ADD ER6, #2
+    ST ER10, [EA+]
+    ST ER10, [EA+]
+    ST ER10, [EA+]
+    ST ER10, [EA+]
     ADD ER8, #-1
     BNE __clear_bl
     RT
@@ -226,28 +275,35 @@ __buffered_e:
     RT
 
 ; flip(): copy the back buffer to both LCD bitplanes (shows the finished frame)
+; 4x unrolled using [EA+] dst stores: 256 iterations instead of 1024.
 __flip:
     RT ;@app  cwapp: khong co back buffer -> flip la no-op
-    MOV R12, #0
-__flip_p:
+    MOV R12, #0 ;@2p
+__flip_p: ;@2p
     ST R12, 0F037H ;@2p
     MOV R6, #0
     MOV R7, #0E0H
-    MOV R10, #0
-    MOV R11, #0F8H
+    LEA 0F800H
     MOV R8, #0
-    MOV R9, #4
+    MOV R9, #1
 __flip_l:
     L ER4, [ER6]
-    ST ER4, [ER10]
     ADD ER6, #2
-    ADD ER10, #2
+    ST ER4, [EA+]
+    L ER4, [ER6]
+    ADD ER6, #2
+    ST ER4, [EA+]
+    L ER4, [ER6]
+    ADD ER6, #2
+    ST ER4, [EA+]
+    L ER4, [ER6]
+    ADD ER6, #2
+    ST ER4, [EA+]
     ADD ER8, #-1
     BNE __flip_l
-    ADD R12, #4
+    ADD R12, #4 ;@2p
     CMP R12, #8 ;@2p
-    CMP R12, #4 ;@1p
-    BNE __flip_p
+    BNE __flip_p ;@2p
     RT
 
 ; runtime state init (called once at entry, before top-level code)
@@ -481,11 +537,10 @@ __hspan:
 __hs_b:
     ADD R9, #0E0H
 __hs_go:
-    MOV R12, #0
-__hs_plane:
-    L R3, 0E800H      ;@noapp
-    CMP R3, #0        ;@noapp
-    BNE __hs_ns       ;@noapp
+    MOV R12, #0 ;@2p
+__hs_plane: ;@2p
+    CMP R9, #0F8H ;@2p
+    BLT __hs_ns ;@2p
     ST R12, 0F037H ;@2p
 __hs_ns:
     MOV ER10, ER8
@@ -520,12 +575,11 @@ __hs_f1:
     MOV R3, R13
     ADD R3, #-1
     BEQ __hs_last
-__hs_mid:
     MOV R4, #0
     CMP R6, #0
-    BEQ __hs_m0
+    BEQ __hs_mid
     MOV R4, #0FFH
-__hs_m0:
+__hs_mid:
     ST R4, [ER10]
     ADD ER10, #1
     ADD R3, #-1
@@ -543,13 +597,11 @@ __hs_l0:
 __hs_l1:
     ST R4, [ER10]
 __hs_next:
-    ADD R12, #4
-    L R3, 0E800H      ;@noapp
-    CMP R3, #0        ;@noapp
-    BNE __hs_done     ;@noapp
+    CMP R9, #0F8H ;@2p
+    BLT __hs_done ;@2p
+    ADD R12, #4 ;@2p
     CMP R12, #8 ;@2p
-    CMP R12, #4 ;@1p
-    BNE __hs_plane
+    BNE __hs_plane ;@2p
 __hs_done:
     RT
 __hs_r:
@@ -749,6 +801,10 @@ __copy_rect:
     BNE __copy_out
     CMP R11, #0
     BNE __copy_out
+    CMP R4, #0
+    BEQ __copy_out
+    CMP R6, #0
+    BEQ __copy_out
     ST R0, 0E810H      ; x
     ST R2, 0E811H      ; y
     ST R4, 0E812H      ; w
@@ -825,6 +881,10 @@ __invert_rect:
     BNE __invert_out
     CMP R3, #0
     BNE __invert_out
+    CMP R4, #0
+    BEQ __invert_out
+    CMP R6, #0
+    BEQ __invert_out
     MOV R5, R6         ; h (low byte) survives in R5
     MOV R13, #0        ; row
 __invert_row:
@@ -861,16 +921,15 @@ __invert_col:
     CMP R10, #0       ;@noapp
     BNE __invert_buf  ;@noapp
     ADD R7, #0F8H
-    MOV R11, #0
-__invert_p:
+    MOV R11, #0 ;@2p
+__invert_p: ;@2p
     ST R11, 0F037H ;@2p
     L R10, [ER6]
     XOR R10, R8
     ST R10, [ER6]
-    ADD R11, #4
+    ADD R11, #4 ;@2p
     CMP R11, #8 ;@2p
-    CMP R11, #4 ;@1p
-    BNE __invert_p
+    BNE __invert_p ;@2p
     BAL __invert_next
 __invert_buf:
     ADD R7, #0E0H
@@ -917,37 +976,30 @@ __cr_wok:
     BLE __cr_out
     CMP R6, #0
     BLE __cr_out
+    PUSH ER14
+    MOV R14, R0          ; x0 (0..191) survives __hspan (uses R0..R13 only)
+    MOV R15, R0
+    ADD R15, R4          ; x1 = x + w (1..192)
     MOV R7, #0
-    PUSH ER0             ; x
-    PUSH ER2             ; y
-    PUSH ER4             ; w
-    PUSH ER6             ; h (word: R6 low, R7 = 0)
 __clear_rect_row:
-    POP ER6
-    POP ER4
-    POP ER2
-    POP ER0
-    MOV R12, R6
-    OR R12, R7
+    CMP R6, #0
     BEQ __clear_rect_done
-    ; stash the next row's values
-    MOV ER10, ER2
-    ADD ER10, #1
-    MOV ER12, ER6
-    ADD ER12, #-1
-    PUSH ER0
-    PUSH ER10
-    PUSH ER4
-    PUSH ER12
-    ; __hspan(x0=x, x1=x+w, y, c=0)
-    MOV ER10, ER0
-    ADD ER10, ER4        ; x1 = x + w
+    PUSH ER2             ; y
+    PUSH ER6             ; h
+    MOV R0, R14          ; x0
+    MOV R1, #0
     MOV ER4, ER2         ; y
-    MOV ER2, ER10        ; x1
+    MOV R2, R15          ; x1
+    MOV R3, #0
     MOV R6, #0           ; c = 0
     BL __hspan
+    POP ER6
+    POP ER2
+    ADD ER2, #1
+    ADD R6, #-1
     BAL __clear_rect_row
 __clear_rect_done:
+    POP ER14
     POP PC
 __cr_out:
     POP PC

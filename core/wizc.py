@@ -1817,10 +1817,11 @@ def fold(op, a, b):
 
 
 class Parser:
-    def __init__(self, toks, consts=None):
+    def __init__(self, toks, consts=None, optimize=True):
         self.t = toks
         self.i = 0
         self.consts = consts if consts is not None else {}
+        self.optimize = optimize
         self.overridden = set()
         self.builtin = set(self.consts)
 
@@ -2144,6 +2145,46 @@ class Parser:
 
     LEVELS = [('|',), ('^',), ('&',), ('<<', '>>'), ('+', '-'), ('*', '/', '%', '//')]
 
+    def _simp_bin(self, op, l, r):
+        if l[0] == 'num' and r[0] == 'num':
+            fv = fold(op, l[1], r[1])
+            if fv is not None:
+                return ('num', fv)
+        if not getattr(self, 'optimize', True):
+            return ('bin', op, l, r)
+        lp = not Parser.has_call(l)
+        rp = not Parser.has_call(r)
+        lv = l[1] if l[0] == 'num' else None
+        rv = r[1] if r[0] == 'num' else None
+        if op == '+':
+            if rv == 0: return l
+            if lv == 0: return r
+        elif op == '-':
+            if rv == 0: return l
+            if lv == 0: return ('un', '-', r)
+        elif op == '*':
+            if (rv == 0 and lp) or (lv == 0 and rp): return ('num', 0)
+            if rv == 1: return l
+            if lv == 1: return r
+            if rv == -1: return ('un', '-', l)
+            if lv == -1: return ('un', '-', r)
+        elif op == '/':
+            if rv == 1: return l
+        elif op == '|':
+            if rv == 0: return l
+            if lv == 0: return r
+            if (rv == -1 and lp) or (lv == -1 and rp): return ('num', -1)
+        elif op == '^':
+            if rv == 0: return l
+            if lv == 0: return r
+        elif op == '&':
+            if (rv == 0 and lp) or (lv == 0 and rp): return ('num', 0)
+            if rv == -1: return l
+            if lv == -1: return r
+        elif op in ('<<', '>>'):
+            if rv == 0: return l
+        return ('bin', op, l, r)
+
     def bin_level(self, lv):
         if lv == len(self.LEVELS):
             return self.unary()
@@ -2153,11 +2194,7 @@ class Parser:
             if op == '//':
                 op = '/'
             r = self.bin_level(lv + 1)
-            fv = fold(op, l[1], r[1]) if (l[0] == 'num' and r[0] == 'num') else None
-            if fv is not None:
-                l = ('num', fv)
-            else:
-                l = ('bin', op, l, r)
+            l = self._simp_bin(op, l, r)
         return l
 
     def unary(self):
@@ -2169,6 +2206,8 @@ class Parser:
                 return e
             if e[0] == 'num':
                 return ('num', wrap16(-e[1] if t[1] == '-' else ~e[1]))
+            if getattr(self, 'optimize', True) and e[0] == 'un' and e[1] == t[1]:
+                return e[2]
             return ('un', t[1], e)
         return self.primary()
 
@@ -2212,10 +2251,13 @@ INV_JUMP = {'==': 'JNE', '!=': 'JEQ', '<': 'JGES', '>': 'JLES', '<=': 'JGTS', '>
 TRUE_JUMP = {'==': 'JEQ', '!=': 'JNE', '<': 'JLTS', '>': 'JGTS', '<=': 'JLES', '>=': 'JGES'}
 
 
+_PRELUDE_CACHE = {}
+
 class Compiler:
-    def __init__(self, target=None):
+    def __init__(self, target=None, optimize=True):
         from targets import get_target, DEFAULT_TARGET
         self.target = get_target(target or DEFAULT_TARGET)
+        self.optimize = optimize
         self.var_base = self.target.var_base
         self.var_limit = self.target.var_limit
         self.out = []
@@ -2225,6 +2267,7 @@ class Compiler:
         self.funcs = {}
         self.globals = set()
         self.fn = None
+        self.fn_is_leaf = False
         self.locals = set()
         self.declared_global = set()
         self.loops = []
@@ -2233,6 +2276,7 @@ class Compiler:
         self.strings = {}     # tuple(bytes) -> label
         self.reach = {}
         self.notes = []
+        self.has_iasm = False
 
     # -- helpers
     def emit(self, s):
@@ -2300,22 +2344,30 @@ class Compiler:
             for x in node:
                 Compiler.refs_in(x, acc)
 
-    def add_prelude(self, prog, consts):
+    def add_prelude(self, prog, consts, use_cache=True):
         """append the library pieces the program (transitively) calls and the user did not define"""
         user_defs = {x[1] for x in prog if x[0] in ('def', 'rom', 'arr')}
-        snippets = {}
-        provider = {}
-        prelude = dict(PRELUDE)
-        if getattr(self, 'use_vn', False):
-            prelude.update(PRELUDE_VN)
-        for sid, text in prelude.items():
-            if self.target.rom_seg == 0:
-                text = text.replace('_rpeek(', 'peek(')    # ROM strings/sprites live in segment 0: plain peek
-            sp = Parser(lex(text), consts).program()
-            snippets[sid] = sp
-            for x in sp:
-                if x[0] in ('def', 'rom', 'arr'):
-                    provider[x[1]] = sid
+        use_vn = getattr(self, 'use_vn', False)
+        seg0 = (self.target.rom_seg == 0)
+        cache_key = (self.target.name, use_vn, seg0) if use_cache else None
+        if cache_key is not None and cache_key in _PRELUDE_CACHE:
+            snippets, provider = _PRELUDE_CACHE[cache_key]
+        else:
+            snippets = {}
+            provider = {}
+            prelude = dict(PRELUDE)
+            if use_vn:
+                prelude.update(PRELUDE_VN)
+            for sid, text in prelude.items():
+                if seg0:
+                    text = text.replace('_rpeek(', 'peek(')    # ROM strings/sprites live in segment 0: plain peek
+                sp = Parser(lex(text), consts).program()
+                snippets[sid] = sp
+                for x in sp:
+                    if x[0] in ('def', 'rom', 'arr'):
+                        provider[x[1]] = sid
+            if cache_key is not None:
+                _PRELUDE_CACHE[cache_key] = (snippets, provider)
         need = set()
         self.refs_in(prog, need)
         included = []
@@ -2452,13 +2504,14 @@ class Compiler:
         # Vietnamese glyph tables (~1.7 KB) only when a string literal has Vietnamese letters (comments do not
         # count), or the program says `const VIET = 1` (needed only when it builds Vietnamese codes by number)
         self.use_vn = any(t[0] == 'str' and has_vn(t[1]) for t in toks)
-        prog = Parser(toks, consts).program()
+        parser = Parser(toks, consts, optimize=self.optimize)
+        prog = parser.program()
         if consts.get('VIET'):
             self.use_vn = True
         prog = self.rewrite_draw(prog)
         self.user_defs = {x[1] for x in prog if x[0] == 'def'}
         prog = self.rewrite_print(prog, {x[1] for x in prog if x[0] in ('rom', 'arr')})
-        prog = self.add_prelude(prog, consts)
+        prog = self.add_prelude(prog, consts, use_cache=not parser.overridden)
         self.uses_heap = any(x[0] == 'def' and x[1] in (
             'alloc', 'free', 'f_save', 'f_load', 'f_exists', 'f_remove') for x in prog)
         top = []
@@ -2529,6 +2582,8 @@ class Compiler:
         for name, d in self.funcs.items():
             self.func(d)
         self.expand_frames()
+        if self.optimize and not self.has_iasm:
+            self.out = self.peephole(self.out)
         self.emit_data()
         # heap: everything between the last variable and the runtime area at 0xE000.
         # alloc() and the RAM file system live here (cw ~3.5 KB for a typical
@@ -2547,7 +2602,7 @@ class Compiler:
 
     def init_arrays(self):
         for name, (addr, size, vals) in self.arrays.items():
-            if len(set(vals)) == 1 and size > 6:
+            if len(set(vals)) == 1 and size > (4 if self.optimize else 6):
                 lp = self.new_label()
                 self.const(2, addr)
                 self.const(4, size)
@@ -2558,8 +2613,12 @@ class Compiler:
                 self.emit('ADD ER4, #-1')
                 self.emit('BNE ' + lp)
             else:
+                last_v = None
                 for i, v in enumerate(vals):
-                    self.const(0, v)
+                    wv = wrap16(v)
+                    if not self.optimize or last_v != wv:
+                        self.const(0, wv)
+                        last_v = wv
                     self.emit('ST ER0, 0x%04X' % (addr + 2 * i))
 
     def declare(self, d):
@@ -2629,6 +2688,113 @@ class Compiler:
         if total & 1:
             self.out.append('    DB 0')
 
+    @staticmethod
+    def _is_leaf_body(body):
+        """True if body makes no BL calls (no user/builtin calls, no MUL/DIV/SHL/SRA runtime, no ptr index, no asm)."""
+        def chk(node):
+            if isinstance(node, list):
+                return all(chk(x) for x in node)
+            if not isinstance(node, tuple) or not node:
+                return True
+            k = node[0]
+            if k in ('call', 'iasm'):
+                return False
+            if k == 'bin' and node[1] in ('*', '/', '%', '<<', '>>'):
+                return False
+            if k in ('index', 'aassign'):
+                return False
+            return all(chk(x) for x in node)
+        return chk(body)
+
+    def _peep_step(self, lines):
+        out = []
+        i, n = 0, len(lines)
+        while i < n:
+            ln = lines[i]
+            s = ln.strip()
+            nxt = lines[i + 1].strip() if i + 1 < n else ''
+            # Drop ADD ER0, #0
+            if s == 'ADD ER0, #0':
+                i += 1
+                continue
+            # Drop B label immediately followed by label:
+            if s.startswith('B ') and nxt == s[2:].strip() + ':':
+                i += 1
+                continue
+            # Drop PUSH ER0 ; POP ER0
+            if s == 'PUSH ER0' and nxt == 'POP ER0':
+                i += 2
+                continue
+            # PUSH ER0 ; POP ER2 -> MOV ER2, ER0
+            if s == 'PUSH ER0' and nxt == 'POP ER2':
+                out.append('    MOV ER2, ER0')
+                i += 2
+                continue
+            # ST ER0, addr ; L ER0, addr (non-SFR) -> ST ER0, addr
+            if s.startswith('ST ER0, 0x') and nxt.startswith('L ER'):
+                addr_s = s[8:].strip()
+                try:
+                    addr_v = int(addr_s, 16)
+                except ValueError:
+                    addr_v = 0xFFFF
+                if addr_v < 0xF000:
+                    if nxt == 'L ER0, ' + addr_s:
+                        out.append(ln)
+                        i += 2
+                        continue
+                    if nxt == 'L ER2, ' + addr_s:
+                        out.append(ln)
+                        out.append('    MOV ER2, ER0')
+                        i += 2
+                        continue
+            # Unreachable MOV ER0, #0 right after unconditional B before ret label
+            if s.startswith('B ') and nxt == 'MOV ER0, #0' and i + 2 < n and lines[i + 2].strip().endswith('__ret:'):
+                out.append(ln)
+                i += 2
+                continue
+            out.append(ln)
+            i += 1
+        return out
+
+    def peephole(self, lines):
+        # Thread jump-to-jump chains (B/Jcc L1 where L1: B L2 -> L2)
+        jmp_target = {}
+        for i in range(len(lines) - 1):
+            a = lines[i].strip()
+            b = lines[i + 1].strip()
+            if a.endswith(':') and b.startswith('B '):
+                lab = a[:-1]
+                tgt = b[2:].strip()
+                if tgt != lab:
+                    jmp_target[lab] = tgt
+
+        def resolve(lbl):
+            seen = set()
+            while lbl in jmp_target and lbl not in seen:
+                seen.add(lbl)
+                lbl = jmp_target[lbl]
+            return lbl
+
+        if jmp_target:
+            threaded = []
+            for ln in lines:
+                s = ln.strip()
+                for op in ('B ', 'JEQ ', 'JNE ', 'JGES ', 'JLES ', 'JGTS ', 'JLTS '):
+                    if s.startswith(op):
+                        tgt = s[len(op):].strip()
+                        rt = resolve(tgt)
+                        if rt != tgt:
+                            ln = '    ' + op + rt
+                        break
+                threaded.append(ln)
+            lines = threaded
+        for _ in range(4):
+            nxt = self._peep_step(lines)
+            if len(nxt) == len(lines):
+                break
+            lines = nxt
+        return lines
+
     def func(self, d):
         _, name, params, body, ln = d[:5]
         self.fn = name
@@ -2647,13 +2813,16 @@ class Compiler:
         self.locals = names
         for p in params:
             self.alloc('%s.%s' % (name, p))
+        self.fn_is_leaf = self.optimize and self._is_leaf_body(body)
         self.label('f_' + name)
-        self.emit('PUSH LR')
+        if not self.fn_is_leaf:
+            self.emit('PUSH LR')
         self.block(body)
         self.emit('MOV ER0, #0')
         self.label('f_%s__ret' % name)
-        self.emit('POP PC')
+        self.emit('RT' if self.fn_is_leaf else 'POP PC')
         self.fn = None
+        self.fn_is_leaf = False
         self.locals = set()
         self.declared_global = set()
 
@@ -2714,12 +2883,16 @@ class Compiler:
             pass
         elif k == 'if':
             end = self.new_label()
-            for cond, body in s[1]:
+            arms = s[1]
+            has_else = bool(s[2])
+            for ai, (cond, body) in enumerate(arms):
                 nxt = self.new_label()
-                self.branch(cond, nxt, False)
+                is_last = (ai == len(arms) - 1) and not has_else
+                self.branch(cond, end if is_last else nxt, False)
                 self.block(body)
-                self.emit('B ' + end)
-                self.label(nxt)
+                if not is_last:
+                    self.emit('B ' + end)
+                    self.label(nxt)
             self.block(s[2])
             self.label(end)
         elif k == 'while':
@@ -2734,17 +2907,23 @@ class Compiler:
         elif k == 'for':
             _, v, start, stop, step, body, ln = s
             addr = self.var_addr(v, ln)
-            endv = self.alloc('%s.__end%d' % (self.fn or '', self.nlabel))
+            const_stop = self.optimize and stop[0] == 'num'
+            endv = None if const_stop else self.alloc('%s.__end%d' % (self.fn or '', self.nlabel))
             top, cont, end = self.new_label(), self.new_label(), self.new_label()
             self.ex(start)
             self.emit('ST ER0, 0x%04X' % addr)
-            self.ex(stop)
-            self.emit('ST ER0, 0x%04X' % endv)
+            if not const_stop:
+                self.ex(stop)
+                self.emit('ST ER0, 0x%04X' % endv)
             self.label(top)
             self.emit('L ER0, 0x%04X' % addr)
-            self.emit('L ER2, 0x%04X' % endv)
-            self.emit('CMP R0, R2')
-            self.emit('CMPC R1, R3')
+            if const_stop:
+                self._cmp_imm(stop[1])
+            else:
+                self.emit('L ER2, 0x%04X' % endv)
+                self.emit('CMP ER0, ER2' if self.optimize else 'CMP R0, R2')
+                if not self.optimize:
+                    self.emit('CMPC R1, R3')
             self.emit(('JGES ' if step > 0 else 'JLES ') + end)
             self.loops.append((end, cont))
             self.block(body)
@@ -2784,6 +2963,7 @@ class Compiler:
             self.rop_code += hdasm.routine(n, *hdasm.compile_chain(body, ln, WizError))
             self.emit('BL __rop%d' % n)
         elif k == 'iasm':
+            self.has_iasm = True
             for al in s[1].split('\n'):
                 al = al.strip()
                 if al and not al.startswith('#'):
@@ -2832,6 +3012,124 @@ class Compiler:
             self.emit('MOV ER2, ER0')
             self.emit('POP ER0')
 
+    def _cmp_imm(self, v):
+        u = v & 0xFFFF
+        self.emit('CMP R0, #%d' % (u & 0xFF))
+        self.emit('CMPC R1, #%d' % (u >> 8))
+
+    def _emit_mul_const(self, c):
+        """Emit ER0 *= c (mod 2^16) without __mul16 when profitable; returns True if emitted."""
+        u = wrap16(c)
+        if u == 1:
+            return True
+        if u == 0:
+            self.emit('MOV ER0, #0')
+            return True
+        if u == -1:
+            self.emit('MOV ER2, ER0')
+            self.emit('MOV ER0, #0')
+            self.emit('SUB R0, R2')
+            self.emit('SUBC R1, R3')
+            return True
+        if u > 0 and (u & (u - 1)) == 0:
+            k = u.bit_length() - 1
+            self._emit_shl_const(k)
+            return True
+        if u == 3:
+            self.emit('MOV ER2, ER0')
+            self.emit('ADD ER0, ER0')
+            self.emit('ADD ER0, ER2')
+            return True
+        if u == 5:
+            self.emit('MOV ER2, ER0')
+            self.emit('ADD ER0, ER0')
+            self.emit('ADD ER0, ER0')
+            self.emit('ADD ER0, ER2')
+            return True
+        if u == 6:
+            self.emit('ADD ER0, ER0')
+            self.emit('MOV ER2, ER0')
+            self.emit('ADD ER0, ER0')
+            self.emit('ADD ER0, ER2')
+            return True
+        if u == 10:
+            self.emit('MOV ER2, ER0')
+            self.emit('ADD ER0, ER0')
+            self.emit('ADD ER0, ER0')
+            self.emit('ADD ER0, ER2')
+            self.emit('ADD ER0, ER0')
+            return True
+        if u == 12:
+            self.emit('ADD ER0, ER0')
+            self.emit('ADD ER0, ER0')
+            self.emit('MOV ER2, ER0')
+            self.emit('ADD ER0, ER0')
+            self.emit('ADD ER0, ER2')
+            return True
+        if u == 13:
+            self.emit('MOV ER2, ER0')
+            self.emit('SLLC R1, #2')
+            self.emit('SLL R0, #2')
+            self.emit('ADD ER2, ER0')
+            self.emit('ADD ER0, ER0')
+            self.emit('ADD ER0, ER2')
+            return True
+        return False
+
+    def _emit_shl_const(self, k):
+        if k == 0:
+            return
+        if k == 1:
+            self.emit('ADD ER0, ER0')
+        elif k == 2:
+            self.emit('ADD ER0, ER0')
+            self.emit('ADD ER0, ER0')
+        elif 3 <= k <= 7:
+            self.emit('SLLC R1, #%d' % k)
+            self.emit('SLL R0, #%d' % k)
+        elif k == 8:
+            self.emit('MOV R1, R0')
+            self.emit('MOV R0, #0')
+        elif 9 <= k <= 15:
+            self.emit('MOV R1, R0')
+            self.emit('MOV R0, #0')
+            self.emit('SLL R1, #%d' % (k - 8))
+        else:
+            self.emit('MOV ER0, #0')
+
+    def _emit_sra_const(self, k):
+        if k == 0:
+            return
+        if 1 <= k <= 7:
+            self.emit('SRLC R0, #%d' % k)
+            self.emit('SRA R1, #%d' % k)
+        elif k == 8:
+            self.emit('MOV R0, R1')
+            self.emit('EXTBW ER0')
+        elif 9 <= k <= 15:
+            self.emit('MOV R0, R1')
+            self.emit('SRA R0, #%d' % (k - 8))
+            self.emit('EXTBW ER0')
+
+    def _emit_bit_const(self, op, c):
+        u = c & 0xFFFF
+        lo, hi = u & 0xFF, u >> 8
+        mn = {'&': 'AND', '|': 'OR', '^': 'XOR'}[op]
+        for reg, b in (('R0', lo), ('R1', hi)):
+            if op == '&':
+                if b == 0:
+                    self.emit('MOV %s, #0' % reg)
+                elif b != 0xFF:
+                    self.emit('AND %s, #%d' % (reg, b))
+            elif op == '|':
+                if b == 0xFF:
+                    self.emit('MOV %s, #255' % reg)
+                elif b != 0:
+                    self.emit('OR %s, #%d' % (reg, b))
+            else:
+                if b != 0:
+                    self.emit('XOR %s, #%d' % (reg, b))
+
     def ex(self, e):
         k = e[0]
         if k in ('num', 'var', 'str'):
@@ -2875,8 +3173,47 @@ class Compiler:
                 self.emit('L R0, [ER2]')
                 self.emit('MOV R1, #0')
         elif k == 'bin':
-            op = e[1]
-            self.operands(e[2], e[3])
+            op, l, r = e[1], e[2], e[3]
+            if self.optimize:
+                # Commutative constant hoisting (put constant on rhs)
+                if op in ('+', '*', '&', '|', '^') and l[0] == 'num' and r[0] != 'num':
+                    l, r = r, l
+                if r[0] == 'num':
+                    c = wrap16(r[1])
+                    if op == '+' or op == '-':
+                        delta = c if op == '+' else wrap16(-c)
+                        self.ex(l)
+                        if delta == 0:
+                            return
+                        if -64 <= delta <= 63:
+                            self.emit('ADD ER0, #%d' % delta)
+                            return
+                        if (delta & 0xFF) == 0:
+                            self.emit('ADD R1, #%d' % ((delta >> 8) & 0xFF))
+                            return
+                        self.const(2, delta)
+                        self.emit('ADD ER0, ER2')
+                        return
+                    if op in ('&', '|', '^'):
+                        self.ex(l)
+                        self._emit_bit_const(op, c)
+                        return
+                    if op == '*':
+                        self.ex(l)
+                        if self._emit_mul_const(c):
+                            return
+                        self.const(2, c)
+                        self.emit('BL __mul16')
+                        return
+                    if op == '<<' and c >= 0:
+                        self.ex(l)
+                        self._emit_shl_const(c)
+                        return
+                    if op == '>>' and 0 <= c <= 15:
+                        self.ex(l)
+                        self._emit_sra_const(c)
+                        return
+            self.operands(l, r)
             if op == '+':
                 self.emit('ADD ER0, ER2')
             elif op == '-':
@@ -2900,13 +3237,18 @@ class Compiler:
             else:
                 raise WizError('internal: operator %s' % op)
         elif k == 'un':
-            self.ex(e[2])
             if e[1] == '-':
-                self.emit('MOV ER2, ER0')
-                self.emit('MOV ER0, #0')
+                if self.optimize and self.is_leaf(e[2]):
+                    self.load(2, e[2])
+                    self.emit('MOV ER0, #0')
+                else:
+                    self.ex(e[2])
+                    self.emit('MOV ER2, ER0')
+                    self.emit('MOV ER0, #0')
                 self.emit('SUB R0, R2')
                 self.emit('SUBC R1, R3')
             else:
+                self.ex(e[2])
                 self.emit('XOR R0, #255')
                 self.emit('XOR R1, #255')
         elif k in ('cmp', 'and', 'or', 'not'):
@@ -2928,11 +3270,30 @@ class Compiler:
             lo, hi = BUILTINS[name]
             if not lo <= len(args) <= hi:
                 raise WizError('%s() takes %d-%d arguments' % (name, lo, hi), ln)
-            for a in args:
-                self.ex(a)
-                self.emit('PUSH ER0')
-            for i in reversed(range(len(args))):
-                self.emit('POP ER%d' % (2 * i))
+            if self.optimize and len(args) <= 6 and not any(Parser.has_call(a) for a in args):
+                non_leaves = [i for i, a in enumerate(args) if not self.is_leaf(a)]
+                if not non_leaves:
+                    for i, a in enumerate(args):
+                        self.load(2 * i, a)
+                else:
+                    last = non_leaves[-1]
+                    for i in non_leaves[:-1]:
+                        self.ex(args[i])
+                        self.emit('PUSH ER0')
+                    self.ex(args[last])
+                    if last != 0:
+                        self.emit('MOV ER%d, ER0' % (2 * last))
+                    for i, a in enumerate(args):
+                        if self.is_leaf(a):
+                            self.load(2 * i, a)
+                    for i in reversed(non_leaves[:-1]):
+                        self.emit('POP ER%d' % (2 * i))
+            else:
+                for a in args:
+                    self.ex(a)
+                    self.emit('PUSH ER0')
+                for i in reversed(range(len(args))):
+                    self.emit('POP ER%d' % (2 * i))
             if name == 'exit' and self.target.name != 'cwapp':
                 raise WizError('exit() exists only for the cwapp target (a program patched into the firmware)', ln)
             if name == 'pixel':
@@ -2970,12 +3331,17 @@ class Compiler:
         save = self.fn is not None and (name == self.fn or self.fn in self.reach.get(name, ()))
         if save:
             self.emit(';;SAVE ' + self.fn)
-        for a in args:
-            self.ex(a)
-            self.emit('PUSH ER0')
-        for p in reversed(d[2]):
-            self.emit('POP ER0')
-            self.emit('ST ER0, 0x%04X' % self.alloc('%s.%s' % (name, p)))
+        if self.optimize and not save and (len(args) <= 1 or not any(Parser.has_call(a) for a in args)):
+            for p, a in zip(d[2], args):
+                self.ex(a)
+                self.emit('ST ER0, 0x%04X' % self.alloc('%s.%s' % (name, p)))
+        else:
+            for a in args:
+                self.ex(a)
+                self.emit('PUSH ER0')
+            for p in reversed(d[2]):
+                self.emit('POP ER0')
+                self.emit('ST ER0, 0x%04X' % self.alloc('%s.%s' % (name, p)))
         self.emit('BL f_' + name)
         if save:
             self.emit(';;REST ' + self.fn)
@@ -2983,13 +3349,39 @@ class Compiler:
     def branch(self, e, label, jump_if):
         k = e[0]
         if k == 'cmp':
-            self.operands(e[2], e[3])
-            self.emit('CMP R0, R2')
-            self.emit('CMPC R1, R3')
-            self.emit('%s %s' % ((TRUE_JUMP if jump_if else INV_JUMP)[e[1]], label))
+            op, l, r = e[1], e[2], e[3]
+            if self.optimize and l[0] == 'num' and r[0] == 'num':
+                a, b = wrap16(l[1]), wrap16(r[1])
+                res = {'==': a == b, '!=': a != b, '<': a < b, '>': a > b, '<=': a <= b, '>=': a >= b}[op]
+                if res == jump_if:
+                    self.emit('B ' + label)
+                return
+            if self.optimize and r[0] == 'num' and op in ('==', '!=') and r[1] == 0:
+                self.ex(l)
+                self.emit('OR R0, R1')
+                self.emit(('JEQ ' if (op == '==') == jump_if else 'JNE ') + label)
+                return
+            if self.optimize and r[0] == 'num':
+                self.ex(l)
+                self._cmp_imm(r[1])
+            else:
+                self.operands(l, r)
+                if self.optimize:
+                    self.emit('CMP ER0, ER2')
+                else:
+                    self.emit('CMP R0, R2')
+                    self.emit('CMPC R1, R3')
+            self.emit('%s %s' % ((TRUE_JUMP if jump_if else INV_JUMP)[op], label))
         elif k == 'not':
             self.branch(e[1], label, not jump_if)
         elif k == 'and':
+            if self.optimize and e[1][0] == 'num':
+                if not e[1][1]:
+                    if not jump_if:
+                        self.emit('B ' + label)
+                    return
+                self.branch(e[2], label, jump_if)
+                return
             if not jump_if:
                 self.branch(e[1], label, False)
                 self.branch(e[2], label, False)
@@ -2999,6 +3391,13 @@ class Compiler:
                 self.branch(e[2], label, True)
                 self.label(skip)
         elif k == 'or':
+            if self.optimize and e[1][0] == 'num':
+                if e[1][1]:
+                    if jump_if:
+                        self.emit('B ' + label)
+                    return
+                self.branch(e[2], label, jump_if)
+                return
             if jump_if:
                 self.branch(e[1], label, True)
                 self.branch(e[2], label, True)
@@ -3019,8 +3418,8 @@ class Compiler:
 LAST_NOTES = []
 
 
-def compile_to_asm(src, target=None):
-    c = Compiler(target)
+def compile_to_asm(src, target=None, optimize=True):
+    c = Compiler(target, optimize=optimize)
     table = key_consts(c.target.name)
     defined = set(re.findall(r'\bconst\s+(K_[A-Z0-9_]+)', src))
     for ln, line in enumerate(src.split('\n'), 1):

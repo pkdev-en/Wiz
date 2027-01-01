@@ -13,6 +13,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 COMPILER = os.path.join(HERE, '..', 'rop', '580vnx', 'compiler_.py')
 ORG = 0xD400
 MAGIC = 0x5AA5                              # chỗ giữ SP để quay về
+_RET_LABEL = '__wiz_ret_sp'
+_CACHE = {}
 BLOCK = re.compile(r'^([ \t]*)asm[ \t]*:[ \t]*(?:#.*)?$')
 
 
@@ -43,7 +45,7 @@ def expand(src, error):
 
 
 def compile_chain(body, ln, error):
-    """chạy hdcompiler cho một khối -> (địa chỉ nạp, bytes chain)"""
+    """chạy hdcompiler cho một khối -> (địa chỉ nạp, bytes chain, offset chỗ vá SP)"""
     org, code = ORG, []
     for line in body:
         m = re.match(r'org\s+(\S+)', line)
@@ -51,7 +53,12 @@ def compile_chain(body, ln, error):
             org = int(m.group(1), 0)
         else:
             code.append(line)
-    tail = ['er14 = 0x%04X' % MAGIC, 'sp = er14,pop er14']
+    if org & 1:
+        raise error('asm: org 0x%04X phải là địa chỉ chẵn' % org, ln)
+    key = (org, tuple(code))
+    if key in _CACHE:
+        return _CACHE[key]
+    tail = [_RET_LABEL + ':', 'er14 = 0x%04X' % MAGIC, 'sp = er14,pop er14']
     cut = next((k for k, l in enumerate(code) if l.split('#')[0].strip() == 'data:'), len(code))
     code[cut:cut] = tail
     if not any(l.startswith('home:') for l in code):
@@ -60,26 +67,71 @@ def compile_chain(body, ln, error):
                          input='\n'.join(['org 0x%04X' % org] + code), capture_output=True,
                          encoding='utf8', env=dict(os.environ, PYTHONIOENCODING='utf-8'))
     if res.returncode:
-        raise error('asm (hdcompiler): %s' % res.stderr.strip().split('\n')[-1], ln)
+        err_lines = [x for x in res.stderr.strip().split('\n') if x.strip()]
+        raise error('asm (hdcompiler): %s' % (err_lines[-1] if err_lines else 'failed'), ln)
     chain = bytes.fromhex(''.join(res.stdout.rstrip().split('\n')[-1].split()))     # dòng cuối là hex
     if len(chain) & 1:
         chain += b'\0'
-    if chain.count(bytes([MAGIC & 255, MAGIC >> 8])) != 1:
-        raise error('asm: khối không được chứa giá trị 0x%04X' % MAGIC, ln)
-    return org, chain
+    # Xác định chính xác offset của 0x5AA5 qua nhãn __wiz_ret_sp (+4 sau call pop er14),
+    # không bị xung đột kể cả khi dữ liệu người dùng chứa 0x5AA5.
+    m = re.search(r'\b%s\b[^\n]*?([0-9A-Fa-f]{4,5})' % _RET_LABEL, res.stderr)
+    if m:
+        patch_off = int(m.group(1), 16) - org + 4
+        if not (0 <= patch_off <= len(chain) - 2 and chain[patch_off:patch_off + 2] == bytes([MAGIC & 255, MAGIC >> 8])):
+            m = None
+    if not m:
+        if chain.count(bytes([MAGIC & 255, MAGIC >> 8])) != 1:
+            raise error('asm: khối không được chứa giá trị 0x%04X' % MAGIC, ln)
+        patch_off = chain.index(bytes([MAGIC & 255, MAGIC >> 8]))
+    out = (org, chain, patch_off)
+    _CACHE[key] = out
+    return out
 
 
-def routine(n, org, chain):
-    """lệnh máy: giữ thanh ghi, chép chain vào RAM, ghi SP quay về, chuyển SP sang chain."""
-    patch = org + chain.index(bytes([MAGIC & 255, MAGIC >> 8]))
-    s = ['__rop%d:' % n, '    PUSH LR', '    PUSH XR4', '    PUSH QR8', '    BL __rop%d_go' % n,
-         '    POP QR8', '    POP XR4', '    POP PC',
-         '__rop%d_go:' % n, '    PUSH LR', '    PUSH ER14']
-    for k in range(0, len(chain), 2):
-        s += ['    MOV R0, #%d' % chain[k], '    MOV R1, #%d' % chain[k + 1], '    ST ER0, 0%04XH' % (org + k)]
-    s += ['    MOV ER0, SP', '    ST ER0, 0%04XH' % patch,
-          '    MOV R14, #%d' % (org & 255), '    MOV R15, #%d' % (org >> 8),
-          '    MOV SP, ER14', '    POP PC']
+def routine(n, org, chain, patch_off=None):
+    """lệnh máy gọn: giữ thanh ghi + PSW, vòng chép chain từ ROM seg 3 vào RAM, vá SP quay về, chuyển SP."""
+    if patch_off is None:
+        patch_off = chain.index(bytes([MAGIC & 255, MAGIC >> 8]))
+    patch = org + patch_off
+    words = len(chain) >> 1
+    s = ['__rop%d:' % n,
+         '    PUSH LR',
+         '    PUSH XR4',
+         '    PUSH QR8',
+         '    MOV R12, PSW',
+         '    PUSH R12',
+         '    BL __rop%d_go' % n,
+         '    POP R12',
+         '    MOV PSW, R12',
+         '    POP QR8',
+         '    POP XR4',
+         '    POP PC',
+         '__rop%d_go:' % n,
+         '    PUSH LR',
+         '    PUSH ER14',
+         '    MOV R2, #(__rop%d_d & 255)' % n,
+         '    MOV R3, #((__rop%d_d >> 8) & 255)' % n,
+         '    MOV R4, #%d' % (org & 255),
+         '    MOV R5, #%d' % ((org >> 8) & 255),
+         '    MOV R6, #%d' % (words & 255),
+         '    MOV R7, #%d' % ((words >> 8) & 255),
+         '__rop%d_cp:' % n,
+         '    DSRI 3',
+         '    L ER0, [ER2]',
+         '    ST ER0, [ER4]',
+         '    ADD ER2, #2',
+         '    ADD ER4, #2',
+         '    ADD ER6, #-1',
+         '    BNE __rop%d_cp' % n,
+         '    MOV ER0, SP',
+         '    ST ER0, 0%04XH' % patch,
+         '    MOV R14, #%d' % (org & 255),
+         '    MOV R15, #%d' % ((org >> 8) & 255),
+         '    MOV SP, ER14',
+         '    POP PC',
+         '__rop%d_d:' % n]
+    for i in range(0, len(chain), 12):
+        s.append('    DB ' + ', '.join(str(b) for b in chain[i:i + 12]))
     return s
 
 

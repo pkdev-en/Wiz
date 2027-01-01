@@ -55,8 +55,8 @@ python3 core/build.py hello.wz --target cwapp
 ## 🛠️ Custom ROM (fx-580VN X)
 
 ```bash
-python3 custom_rom.py examples/mod_test.ini      # app, menu, SETUP, SHIFT+1 -> mod.bin
-python3 rop.py lc                                # ROP chain (rop/, hdcompiler, GPL-3.0)
+python3 patcher/custom_rom.py your_mod.ini      # app, menu, SETUP, SHIFT+1 -> mod.bin
+python3 core/rop.py lc                          # ROP chain (rop/, hdcompiler, GPL-3.0)
 ```
 
 ## 🎯 Supported Targets
@@ -86,15 +86,15 @@ python3 core/build.py hello.wz
 
 | File / Folder | Description |
 |---|---|
-| `docs/` | Guide |
+| `core/` | Compiler (`wizc.py`), assembler (`u8asm.py`), `build.py`, `runtime.asm`, `targets.py`, `hdasm.py`, `rop.py` |
+| `patcher/` | Custom ROM patchers (`custom_rom.py`, `menu_ext.py`, `patch_menu.py`) |
+| `rop/` | `hdcompiler` ROP chain toolchain (`580vnx`, `880btg`, `libcompiler.py`) |
+| `models/` | Model-specific helpers (`880btg`) |
+| `apps/` | Sample apps (`hello.wz`, `test_all.wz`, `dodge.asm`, ...) |
 | `examples/` | Example Wiz programs |
 | `tests/` | Compiler tests |
 | `tools/` | Development utilities |
-| `build.py` | Build script |
-| `wizc.py` | Wiz compiler |
-| `u8asm.py` | Assembler |
-| `runtime.asm` | Runtime routines |
-| `targets.py` | Hardware target definitions |
+| `docs/` | Guides & notes |
 
 ## 📷 Screenshot
 
